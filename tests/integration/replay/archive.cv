@@ -36,7 +36,9 @@ private fn members(prefix: str) -> HashSet<String> {
 // Select every .cv, including hidden and unexpected files, without extracting xclang.
 private fn selected(action: str, archive: str, gnu: bool) -> Vector<String> {
     var args: Vector<String> = [action, archive];
-    if gnu => args.push("--wildcards");
+    // GNU tar also accepts host:archive. The archive here is always a local file,
+    // including when its absolute path starts with a Windows drive letter.
+    if gnu => args.append(["--force-local", "--wildcards"]);
     args.append(["*.cv", "./.carven-toolchain", "./LICENSE"]);
     return args;
 }
