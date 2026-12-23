@@ -310,6 +310,20 @@ auto regular_file_path(const std::filesystem::path& path) noexcept -> std::files
     }
     return std::filesystem::path(spelling);
 }
+#elif defined(__linux__)
+auto regular_file_path(const std::filesystem::path& path) noexcept -> std::filesystem::path {
+    if (!path.is_absolute()) {
+        return {};
+    }
+    auto error = std::error_code();
+    auto resolved = std::filesystem::canonical(path, error);
+    struct stat info {};
+    if (error || ::stat(resolved.c_str(), &info) != 0 || !S_ISREG(info.st_mode)
+        || info.st_nlink != 1) {
+        return {};
+    }
+    return resolved;
+}
 #endif
 
 auto canonical_path(const std::filesystem::path& path, std::error_code& error) noexcept
@@ -403,7 +417,7 @@ auto canonical(std::string_view path) noexcept -> PathResult {
 }
 
 auto single_link_path(std::string_view path) noexcept -> runtime::String {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
     if (path.find('\0') == std::string_view::npos) {
         const auto name = regular_file_path(path_from_utf8(path)).native();
         if (runtime::utf8_is_valid(name)) {
