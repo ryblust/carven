@@ -2,7 +2,7 @@ import .target using selected_target;
 import tools.workspace.uri using uri_from_path;
 import std::compiler.installation using { ToolchainLayoutError, bundled_cxx }
 import std::compiler.paths using product_include_paths;
-import std::fs using { FileError, canonical, create_directory_new, join, read_text, remove, status }
+import std::fs using { FileError, TemporaryDirectory, canonical, join, read_text, status }
 import std::json using { JSONValue, JSONValueError }
 import std::process using { ProcessError, environment, executable, operating_system, run_with }
 import std::utf using {
@@ -108,47 +108,37 @@ private const fn system_directories(
     let driver = bundled_cxx(executable()?)?;
     let windows = operating_system() == .Windows;
     let empty: str = if windows { "NUL" } else { "/dev/null" };
-    let temporary = environment(if windows { "TEMP" } else { "TMPDIR" })?;
-    if windows && temporary.is_empty() => return [];
-    for index in 0..8 {
-        let scratch = join(
-            if temporary.is_empty() { "/tmp" } else { temporary.as_str() },
-            f"carven-search-{index}"
-        );
-        if !create_directory_new(scratch)? => continue;
-        let log = join(scratch, "search.txt");
-        let text = try {
-            let exit = run_with(
-                driver,
-                ["-E", "-v", "-x", "c++", empty as String, "-o", empty as String],
-                {
-                    directory: root,
-                    stderr: log,
-                    ...
-                }
-            )?;
-            if exit == 0 { read_text(log)? } else { String {} }
-        } catch {
-            FileError(_) | ProcessError(_) => String {},
-        };
-        remove(log)?;
-        remove(scratch)?;
-        var paths: Vector<String> = [];
-        var reading = false;
-        var input = LineCursor::new(text);
-        while {
-            match input.next() {
-                .Missing => break,
-                .Found(line) => {
-                    if line == "#include <...> search starts here:" => reading = true;
-                    else if reading && line == "End of search list." => return paths;
-                    else if reading && starts_with(line, " ") {
-                        paths.push(substring(line, 1, line.byte_length())?);
-                    }
-                },
+    let directory = TemporaryDirectory::create()?;
+    let log = join(directory.path(), "search.txt");
+    let text = try {
+        let exit = run_with(
+            driver,
+            ["-E", "-v", "-x", "c++", empty as String, "-o", empty as String],
+            {
+                directory: root,
+                stderr: log,
+                ...
             }
+        )?;
+        if exit == 0 { read_text(log)? } else { String {} }
+    } catch {
+        FileError(_) | ProcessError(_) => String {},
+    };
+    directory.close()?;
+    var paths: Vector<String> = [];
+    var reading = false;
+    var input = LineCursor::new(text);
+    while {
+        match input.next() {
+            .Missing => break,
+            .Found(line) => {
+                if line == "#include <...> search starts here:" => reading = true;
+                else if reading && line == "End of search list." => return paths;
+                else if reading && starts_with(line, " ") {
+                    paths.push(substring(line, 1, line.byte_length())?);
+                }
+            },
         }
-        break;
     }
     return [];
 }

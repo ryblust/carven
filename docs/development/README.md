@@ -28,20 +28,20 @@ Use this sequence to test the combination of the compiler, Standard Craft
 and runtime in your checkout. Choose an empty installation prefix.
 
 ```sh
-carven interpret bootstrap.cv
+carven interpret scripts/toolchain/bootstrap.cv
 build/release/bin/carven interpret tests/run.cv
-build/release/bin/carven interpret install.cv -- "$HOME/tools/carven"
+build/release/bin/carven interpret scripts/toolchain/install.cv -- "$HOME/tools/carven"
 "$HOME/tools/carven/bin/carven" --version
 ```
 
-The installed compiler interprets [bootstrap.cv](../../bootstrap.cv).
+The installed compiler interprets [bootstrap.cv](../../scripts/toolchain/bootstrap.cv).
 It builds a first compiler in a separate workspace. That compiler builds
 the distribution group from the checkout. The test driver uses the built
 compiler. Install with that same compiler after the tests pass.
 
 The bootstrap uses the paired xclang. To supply an archive, pass
 `-- --xclang-archive PATH.tar.xz` to the bootstrap script. Keep the native
-SDK available on the build host. The [xclang setup](../../tools/setup/xclang.cv)
+SDK available on the build host. The [xclang setup](../../scripts/toolchain/xclang.cv)
 checks the archive against the host and expected digest.
 
 - With an explicit prefix, add `PREFIX/bin` to your path. On macOS and
@@ -50,14 +50,14 @@ checks the archive against the host and expected digest.
   `~/.local/share/carven` and creates links in `~/.local/bin` on macOS and
   Linux. On Windows it uses `%LOCALAPPDATA%\Carven`.
 - To package a complete installation, run
-  `build/release/bin/carven interpret install.cv -- --archive carven.tar.gz`
+  `build/release/bin/carven interpret scripts/toolchain/install.cv -- --archive carven.tar.gz`
   with a fresh destination. Distribute the corresponding checksum.
 
 ## Bootstrap on CI
 
 The [CI workflow](../../.github/workflows/ci.yml) downloads the latest
 released Carven toolchain for each host. Its compiler runs the same
-`bootstrap.cv` command as a local build. CI selects the latest stable
+`scripts/toolchain/bootstrap.cv` command as a local build. CI selects the latest stable
 xclang once for all hosts and verifies each package against its release
 digest. To reproduce that build with a different xclang than the checkout
 specifies, set `CARVEN_XCLANG_SHA256` to the verified digest for your host.
@@ -68,9 +68,16 @@ archive below. This selects the C++ route explicitly. Clear both variables
 once a compatible toolchain is published. A missing or invalid release
 package stops the build.
 
+Run [Distribution](../../.github/workflows/distribution.yml) on the exact
+commit that passed CI. It collects the artifacts. Unpack the result and
+verify the toolchains and source seed against their checksums. Upload the
+archives, checksum files and VS Code extension as individual GitHub Release
+assets. Preserve the filenames so CI can find each platform package. After
+switching to the release, rerun the bootstrap on all three hosts.
+
 ## Start from C++ sources
 
-On a macOS machine with a working toolchain, run `carven interpret seed.cv`
+On a macOS machine with a working toolchain, run `carven interpret scripts/toolchain/seed.cv`
 in the checkout with an unused `build/seed` destination. Transfer that
 directory as a unit. The seed contains generated sources, a response file
 and the matching Crafts. It builds the initial compiler.
@@ -91,6 +98,18 @@ For a GNU target, ensure the selected sysroot and native libraries use the
 intended glibc ABI. Use a toolchain for the machine that will run the first
 compiler. Check the target with `clang++ -dumpmachine`.
 
+On Windows x86-64 use the MinGW driver from xclang. Set `XCLANG` in
+Git Bash and run these commands in the seed directory. The initial
+interpreter evaluates nested expressions on the native stack. Reserve
+32 MiB of stack space when linking this executable.
+
+```sh
+sha256sum -c SHA256SUMS
+mkdir -p bin
+"$XCLANG/bin/clang++.exe" @build.rsp -Wl,--stack,33554432 -o bin/carven.exe
+bin/carven.exe --version
+```
+
 Keep `bin/carven` with its sibling `crafts`. Return to the matching source
 checkout and run the bootstrap with the absolute path to that compiler and
 the host xclang archive. Verify the resulting installation by building
@@ -98,24 +117,30 @@ the host xclang archive. Verify the resulting installation by building
 
 ## Generate the reference
 
-From the repository root, run `carven interpret reference.cv` with the SDK built
+From the repository root, run `carven interpret scripts/docs/reference.cv` with the SDK built
 from this checkout. The script calls `Project.standard` once for the declaration signatures,
 documentation and diagnostic rules that `carven doc` uses. It generates
 the GitHub module pages and the index for both languages on the website.
-Run `carven interpret reference.cv -- --check` to detect stale files without
+Run `carven interpret scripts/docs/reference.cv -- --check` to detect stale files without
 writing them.
 
 The [website build](../../website/README.md) reads the English and Chinese
 pages directly from `docs/`. Keep the two lesson indexes in the same order.
 
-## Repository tools
+## Repository scripts
+
+The [build plan](../../build.cv) stays at the repository root. Run the
+[maintenance scripts](../../scripts/) from that directory. The [tools](../../tools/)
+directory contains the sources for the formatter, analyzer, language server
+and Hosting library.
 
 [Standard analysis](../../crafts/carven/std/analysis.cv) is the API used by
-[review scripts](../../tools/review/). The [analyzer](../../tools/analyzer/)
+[review scripts](../../scripts/review/). The [analyzer](../../tools/analyzer/)
 serves project queries. For example, run
-`carven interpret tools/review/impact.cv -- examples` from the source root.
+`carven interpret scripts/review/impact.cv -- examples` from the source root.
 Save an edit in the example project, then press Enter to see which modules
 the change affects.
 
-[Setup helpers](../../tools/setup/) stage xclang and use Windows system
-tools for copying, checksums and cleanup.
+The [toolchain scripts](../../scripts/toolchain/) bootstrap the compiler,
+install the SDK and export the source seed. Their [platform module](../../scripts/toolchain/platform.cv)
+selects system tools for copying, archiving and checksums.

@@ -35,12 +35,18 @@ export function nextFileName(files: Record<string, string>, entry = 'main.cv'): 
 export interface ProjectSnapshot {
   files: Record<string, string>;
   stdin: string;
+  argumentText: string;
+}
+
+export function programArguments(text: string): string[] {
+  return text.split(/\r?\n/).filter((line) => line.length > 0);
 }
 
 export function presetWorkspace(preset: WorkspacePreset): ProjectSnapshot {
   return {
     files: { [preset.entry ?? 'main.cv']: preset.source, ...preset.files },
     stdin: preset.stdin ?? '',
+    argumentText: preset.argumentText ?? '',
   };
 }
 
@@ -77,18 +83,30 @@ export function restoreProjectDraft(
     JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
   const current = sameFiles(value.base.files, base.files);
   const previousBase = current ? value.base.files : remap(value.base.files);
-  if (!previousBase || !sameFiles(previousBase, base.files) || value.base.stdin !== base.stdin)
+  if (
+    !previousBase ||
+    !sameFiles(previousBase, base.files) ||
+    value.base.stdin !== base.stdin ||
+    (value.base.argumentText ?? '') !== base.argumentText
+  )
     return undefined;
   const files = current ? value.files : remap(value.files);
+  const argumentText = value.argumentText ?? '';
   if (
     !files ||
     typeof files[preset.entry ?? 'main.cv'] !== 'string' ||
-    typeof value.stdin !== 'string'
+    typeof value.stdin !== 'string' ||
+    typeof argumentText !== 'string'
   )
     return undefined;
   try {
-    const validated = validateExecutionInput({ entry: preset.entry, files, stdin: value.stdin });
-    return { files: validated.files!, stdin: validated.stdin! };
+    const validated = validateExecutionInput({
+      entry: preset.entry,
+      files,
+      stdin: value.stdin,
+      arguments: programArguments(argumentText),
+    });
+    return { files: validated.files!, stdin: validated.stdin!, argumentText };
   } catch {
     return undefined;
   }

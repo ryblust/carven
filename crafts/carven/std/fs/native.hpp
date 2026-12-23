@@ -3,6 +3,7 @@
 #include <carven/runtime/collection/slice.hpp>
 #include <carven/runtime/collection/vector.hpp>
 #include <carven/runtime/text/value.hpp>
+#include <carven/runtime/value/tuple.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +36,18 @@ private:
     QueryObservations* previous;
     std::size_t previous_budget;
 };
+
+class TemporaryState;
+
+struct Temporary final {
+    std::shared_ptr<TemporaryState> state;
+};
+
+using TemporaryResult = runtime::Tuple<std::int32_t, Temporary>;
+auto temporary(std::string_view parent) noexcept -> TemporaryResult;
+auto temporary_path(const Temporary& directory) noexcept -> runtime::String;
+auto cleanup(const Temporary& directory) noexcept -> std::int32_t;
+auto keep(const Temporary& directory) noexcept -> void;
 
 class ReaderState;
 

@@ -4,13 +4,12 @@ import std::compiler.installation using compiler;
 import std::fs using {
     FileError,
     canonical,
-    create_directory_new,
+    TemporaryDirectory,
     filename,
     join,
     link_status,
     parent,
     read_text,
-    remove,
     resolve,
     signature,
     status,
@@ -18,7 +17,7 @@ import std::fs using {
 }
 import std::json using { JSONParseError, JSONValue, JSONValueError, encode }
 import std::meta using active_case;
-import std::process using { ProcessError, environment, find_executable, operating_system, run_with }
+import std::process using { ProcessError, find_executable, run_with }
 import std::utf using { ends_with, lines, starts_with }
 
 private struct TidyError {
@@ -275,7 +274,7 @@ private struct Options {
 
 private const fn usage() {
     println(
-        "Usage: carven interpret clang_tidy.cv -- [PRODUCT | --all] [--unit PATH] [--debug | --release] [--clang-tidy PATH] [--warnings-as-errors]"
+        "Usage: carven interpret scripts/review/tidy.cv -- [PRODUCT | --all] [--unit PATH] [--debug | --release] [--clang-tidy PATH] [--warnings-as-errors]"
     );
     println(
         "Analyze generated C++ from the current build. Default selection: enabled products and the project profile."
@@ -286,7 +285,7 @@ private const fn usage() {
     println(
         "--unit matches one exact generated-relative path or a unique filename. Build the desired product/profile first."
     );
-    println("For a full audit use carven run --release clang_tidy.cv -- --all.");
+    println("For a full audit use carven run --release scripts/review/tidy.cv -- --all.");
     println("--warnings-as-errors makes any enabled diagnostic warning fail the audit.");
     println(
         "Use clang-tidy on PATH or give its executable explicitly. Binary PCH is replayed as a textual include."
@@ -334,20 +333,6 @@ private const fn options(args: [String]) -> Options throw TidyError {
     }
     require(!result.all || result.product.is_empty(), "Choose a product or --all.")?;
     return result;
-}
-
-private const fn temporary() -> String throw FileError + ProcessError + TidyError {
-    var base = environment("TMPDIR")?;
-    if base.is_empty() && operating_system() == .Windows => base = environment("TEMP")?;
-    if base.is_empty() && operating_system() != .Windows => base = "/tmp";
-    require(!base.is_empty(), "Set TEMP to a writable temporary directory.")?;
-    let root = canonical(base)?;
-    var ordinal = 0usize;
-    while {
-        let path = join(root, f"carven-clang-tidy-{ordinal}");
-        if create_directory_new(path)? => return path;
-        ordinal += 1;
-    }
 }
 
 private struct Product {
@@ -660,19 +645,7 @@ private const fn main(args) throw FileError + ProcessError + TidyError {
         return;
     }
     let root = canonical(".")?;
-    let scratch = temporary()?;
-    let failure = try {
-        inspect(root, scratch, selected)?;
-        String {}
-    } catch {
-        TidyError(error) => error.message,
-        FileError(error) => error.message,
-        ProcessError(.System(code)) =>
-            f"Cannot launch project query or clang-tidy (system error {code}).",
-    };
-    for name in ["project.json", "compile_commands.json", "sources.rsp", "resource-dir.txt"] {
-        remove(join(scratch, name))?;
-    }
-    remove(scratch)?;
-    if !failure.is_empty() => throw TidyError { message: failure };
+    let directory = TemporaryDirectory::create()?;
+    inspect(root, directory.path(), selected)?;
+    directory.close()?;
 }

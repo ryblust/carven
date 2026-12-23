@@ -1,0 +1,94 @@
+import std::build using { project, source_files }
+import std::fs using { canonical, join, status }
+import std::compiler.installation using root as toolchain;
+import std::process using { environment, executable, find_executable, run }
+
+private const output = "build/browser";
+private const reactor = "bin/carven.wasm";
+
+private fn invoke(program: str, args: [String]) {
+    let code = run(program, args)?;
+    assert(code == 0, f"{program} exited with status {code}");
+}
+
+let configured = environment("WASI_SDK_PATH")?;
+assert(!configured.is_empty(), "Set WASI_SDK_PATH to the WASI SDK root");
+let wasi = canonical(configured)?;
+let driver = join(wasi, "bin/clang++");
+assert(status(driver)? == .File, f"Missing {driver}");
+let sdk = join(toolchain(executable()?)?, "crafts/carven");
+let sources = source_files({
+    trees: ["tools/hosting/src"],
+    files: [
+        "website/wasm/entry.cv",
+        "website/wasm/bridge.cpp",
+        "src/evaluation/native/execution.cpp"
+    ],
+    ...
+})?;
+let root = canonical(".")?;
+project({
+    profile: .Release,
+    cxx: driver,
+    build_directory: output,
+    targets: [
+        {
+            name: "browser",
+            kind: .SourceLibrary,
+            sources: ["website/wasm/native-io.cpp", "website/wasm/catalog.cpp"],
+            headers: [
+                join(sdk, "std/io/native.hpp"),
+                join(sdk, "std/process/current.hpp"),
+                join(sdk, "std/process/native.hpp"),
+            ],
+            ...
+        },
+        {
+            dependencies: ["browser"],
+            name: "playground",
+            output_path: reactor,
+            sources: &&sources,
+            options: {
+                settings: [
+                    .CppStandard(.Cpp23),
+                    .Exceptions(false),
+                    .RTTI(false),
+                    .LTO(.Full),
+                    .StripSymbols(false)
+                ],
+                native: {
+                    include_dirs: ["tools/hosting/include"],
+                    compile_flags: [
+                        "-ffunction-sections",
+                        "-fdata-sections",
+                        f"-ffile-prefix-map={root}=.",
+                        f"-ffile-prefix-map={sdk}=crafts/carven",
+                        f"-ffile-prefix-map={root}/{output}=.",
+                    ],
+                    link_flags: [
+                        "-mexec-model=reactor",
+                        "-Wl,--export=carven_execute",
+                        "-Wl,--export=carven_close",
+                        "-Wl,-z,stack-size=2097152",
+                        "-Wl,--gc-sections",
+                        "-Wl,--strip-all",
+                        "-Wl,--lto-O3",
+                    ],
+                    ...
+                },
+            },
+            ...
+        }
+    ],
+    ...
+})?;
+invoke(
+    find_executable("node")?,
+    [
+        "website/wasm/package.mjs",
+        f"{output}/release/{reactor}",
+        sdk,
+        wasi,
+        "website/public/playground-assets",
+    ]
+)?;

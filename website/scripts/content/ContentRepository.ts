@@ -1,4 +1,5 @@
 import { join, relative, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Context, Effect, FileSystem, Layer, Schema } from 'effect';
 import type { ArticleDocument } from '../../src/content/schema.ts';
 import { ContentError } from './model.ts';
@@ -15,6 +16,15 @@ const SourcePath = Schema.String.check(
   Schema.isPattern(/^(?:[a-z][a-z0-9-]*\/)*[A-Za-z][A-Za-z0-9.-]*\.md$/),
 );
 const decodeSourcePath = Schema.decodeUnknownEffect(SourcePath);
+
+// Keep the same working directory as "carven run" in examples/, including the
+// data paths used by inline tests. Only ship the files used by these programs.
+const tour = {
+  audio_mixer: [],
+  log_analyzer: ['analysis.cv', 'sources.cv', 'samples/application.log', 'samples/gateway.log'],
+  config_inspector: ['options.cv'],
+  registry: ['catalog.cv', 'scene.cv', 'wire.cv'],
+};
 
 export class ContentRepository extends Context.Service<
   ContentRepository,
@@ -111,6 +121,28 @@ export class ContentRepository extends Context.Service<
         modules.set(
           'hero.ts',
           `// Generated from the homepage project in src/content/hero*.cv.\nexport const hero = ${JSON.stringify(hero)};\n`,
+        );
+        const projects = [];
+        for (const [directory, paths] of Object.entries(tour)) {
+          const read = (path: string) => {
+            const file = fileURLToPath(new URL(`../../../examples/${path}`, import.meta.url));
+            return fs
+              .readFileString(file)
+              .pipe(
+                Effect.mapError((cause) => new ContentError({ file, operation: 'read', cause })),
+              );
+          };
+          const entry = `${directory}/main.cv`;
+          const files: Record<string, string> = {};
+          for (const name of paths) {
+            const path = `${directory}/${name}`;
+            files[path] = yield* read(path);
+          }
+          projects.push([directory, { entry, source: yield* read(entry), files }]);
+        }
+        modules.set(
+          'examples.ts',
+          `// Generated from examples/.\nexport const tour = ${JSON.stringify(Object.fromEntries(projects))};\n`,
         );
         const index = resolve(root, '../docs/standard/api/symbols.json');
         const search = yield* Effect.try({

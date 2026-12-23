@@ -40,7 +40,7 @@ private async fn main(
     args
 ) throw UsageError + AnalysisError + StdinError + StdoutError + FileError {
     if args.is_empty() || args.length() > 2 =>
-        throw UsageError { "usage: carven interpret impact.cv -- PROJECT [ENTRY]" };
+        throw UsageError { "usage: carven interpret scripts/review/impact.cv -- PROJECT [ENTRY]" };
     var project = Project::open(args[0])?;
     let before = await project.scan(work)?;
     if before.coverage != .Complete => throw AnalysisError::Incomplete(before.coverage);

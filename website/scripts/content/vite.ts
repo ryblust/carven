@@ -15,13 +15,15 @@ export function contentPlugin(): Plugin {
       const controller = new AbortController();
       const contentDirectory = resolve(server.config.root, '../docs');
       const heroDirectory = resolve(server.config.root, 'src/content');
+      const exampleDirectory = resolve(server.config.root, '../examples');
 
       const changed = (event: string, file: string) => {
         const path = relative(contentDirectory, file);
         if (
           !['add', 'change', 'unlink'].includes(event) ||
           ((path.startsWith('..') || (!path.endsWith('.md') && !path.endsWith('symbols.json'))) &&
-            !['hero.cv', 'hero-build.cv'].includes(relative(heroDirectory, file)))
+            !['hero.cv', 'hero-build.cv'].includes(relative(heroDirectory, file)) &&
+            (relative(exampleDirectory, file).startsWith('..') || !/\.(cv|log)$/.test(file)))
         )
           return;
 
@@ -46,7 +48,7 @@ export function contentPlugin(): Plugin {
           });
       };
 
-      server.watcher.add([contentDirectory, heroDirectory]);
+      server.watcher.add([contentDirectory, heroDirectory, exampleDirectory]);
       server.watcher.on('all', changed);
       dispose = () => {
         server.watcher.off('all', changed);

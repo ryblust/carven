@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -394,6 +395,147 @@ QueryObservationScope::~QueryObservationScope() {
     deduplicate(observations.directories);
     deduplicate(observations.missing);
     deduplicate(observations.paths);
+}
+
+// Copies refer to one reservation. Never remove a different directory at the same path.
+class TemporaryState final {
+public:
+    std::filesystem::path path;
+    bool owned = false;
+#if defined(_WIN32)
+    HANDLE directory = INVALID_HANDLE_VALUE;
+#elif !defined(__wasi__)
+    int directory = -1;
+#endif
+
+    auto release() noexcept -> void {
+        owned = false;
+#if defined(_WIN32)
+        if (directory != INVALID_HANDLE_VALUE) {
+            CloseHandle(std::exchange(directory, INVALID_HANDLE_VALUE));
+        }
+#elif !defined(__wasi__)
+        if (directory >= 0) {
+            ::close(std::exchange(directory, -1));
+        }
+#endif
+    }
+
+    auto clean() noexcept -> std::int32_t {
+        if (!owned) {
+            return 0;
+        }
+#if defined(_WIN32)
+        // Keep the original directory pinned against rename until cleanup.
+        release();
+#elif !defined(__wasi__)
+        struct stat original {};
+        struct stat current {};
+        if (::fstat(directory, &original) != 0 || ::lstat(path.c_str(), &current) != 0) {
+            return io_error();
+        }
+        if (original.st_dev != current.st_dev || original.st_ino != current.st_ino) {
+            return EINVAL;
+        }
+#endif
+        auto error = std::error_code();
+        std::filesystem::remove_all(path, error);
+        if (!error) {
+            release();
+        }
+        return error.value();
+    }
+
+    ~TemporaryState() noexcept {
+        clean();
+        release();
+    }
+};
+
+auto temporary(std::string_view parent) noexcept -> TemporaryResult {
+    const auto failure = [](std::int32_t code) noexcept -> TemporaryResult {
+        return {code, {{}, {}}};
+    };
+#if defined(__wasi__)
+    (void)parent;
+    return failure(ENOTSUP);
+#else
+    if (parent.find('\0') != std::string_view::npos || !runtime::utf8_is_valid(parent)) {
+        return failure(EINVAL);
+    }
+    auto error = std::error_code();
+    const auto base =
+        parent.empty() ? std::filesystem::temp_directory_path(error) : path_from_utf8(parent);
+    if (error) {
+        return failure(error.value());
+    }
+    const auto root = std::filesystem::canonical(base, error);
+    if (error) {
+        return failure(error.value());
+    }
+    auto state = std::make_shared<TemporaryState>();
+#if defined(_WIN32)
+    static auto serial = std::atomic<std::uint64_t> {0};
+    for (auto i = 0; i < 128; ++i) {
+        state->path = root
+            / ("carven-" + std::to_string(GetCurrentProcessId()) + "-"
+               + std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
+        if (CreateDirectoryW(state->path.c_str(), nullptr)) {
+            state->directory = CreateFileW(
+                state->path.c_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr
+            );
+            if (state->directory == INVALID_HANDLE_VALUE) {
+                const auto code = GetLastError();
+                RemoveDirectoryW(state->path.c_str());
+                return failure(static_cast<std::int32_t>(code));
+            }
+            break;
+        }
+        const auto code = GetLastError();
+        if (code != ERROR_ALREADY_EXISTS) {
+            return failure(static_cast<std::int32_t>(code));
+        }
+    }
+    if (state->directory == INVALID_HANDLE_VALUE) {
+        return failure(EEXIST);
+    }
+#else
+    auto pattern = (root / "carven-XXXXXX").string();
+    if (!runtime::utf8_is_valid(pattern)) {
+        return failure(EILSEQ);
+    }
+    if (!::mkdtemp(pattern.data())) {
+        return failure(io_error());
+    }
+    state->path = pattern;
+    state->directory = ::open(pattern.c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+    if (state->directory < 0) {
+        const auto code = io_error();
+        ::rmdir(pattern.c_str());
+        return failure(code);
+    }
+#endif
+    state->owned = true;
+    return {0, {Temporary {std::move(state)}, {}}};
+#endif
+}
+
+auto temporary_path(const Temporary& directory) noexcept -> runtime::String {
+    return path_text(directory.state->path);
+}
+
+auto cleanup(const Temporary& directory) noexcept -> std::int32_t {
+    return directory.state->clean();
+}
+
+auto keep(const Temporary& directory) noexcept -> void {
+    directory.state->release();
 }
 
 auto OpenResult::take_reader() noexcept -> Reader {
@@ -856,6 +998,10 @@ auto native_files(std::string_view root, bool recursive, std::string_view exclud
 }
 
 auto open(std::string_view path) noexcept -> OpenResult {
+    // Reject the empty name before a host can resolve it to the current directory.
+    if (path.empty()) {
+        return {.reader = {}, .code = ENOENT};
+    }
     if (path.find('\0') != std::string_view::npos) {
         return {.reader = {}, .code = EINVAL};
     }

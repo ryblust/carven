@@ -162,4 +162,5 @@ export interface WorkspacePreset {
   files?: Record<string, string>;
   selectedFile?: string;
   stdin?: string;
+  argumentText?: string;
 }

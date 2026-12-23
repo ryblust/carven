@@ -7,9 +7,14 @@ Playground and its acceptance tests.
 
 ## Projects and paths
 
-Each preset supplies its complete file inventory and an entry path. Main-menu
-projects use `src/main.cv`, source modules under `src/`, and inputs under `data/`.
-Standalone examples also support root-level `main.cv`.
+Each preset supplies its files and an entry path. **Repository examples**
+use the original sources and sample files from [examples/](../../../examples/).
+The build preserves paths relative to that directory so that Run and Test
+read the same data as the local programs. Stream Collector and Live Gameplay
+need a C++ host. Follow the [local instructions](../../../examples/README.md)
+to run those two programs.
+
+The other projects use `src/main.cv` or a standalone `main.cv`.
 
 The compiler omits the outermost `src/` from module names. From `src/main.cv`,
 both `summary` and `.summary` select `src/summary.cv`. From
@@ -26,7 +31,7 @@ beside that entry: `src/helper.cv` for `src/main.cv`, or
 avoid flat/`src/` module conflicts. Selecting another file does not change the
 program entry.
 
-Edits and standard input are saved per project in the browser. Switching projects
+Edits, program arguments and standard input are saved per project in the browser. Switching projects
 restores their separate drafts. Drafts belong to the preset version they were
 edited from. A directory-only preset change can migrate known source and input
 paths while preserving edits; other preset changes leave older drafts in storage
@@ -65,10 +70,14 @@ the input panel and reaches EOF when consumed. Timers use the WASI host. The
 browser cannot launch processes, call arbitrary native C++, or use TCP providers.
 Use the local toolchain for those programs. Generate C++ returns source files without launching native tools.
 
-The execution API accepts program `arguments` and passes them to
-interpreted `main(args)`. Empty arguments and UTF-8 text, including newlines, are
-preserved. The editor has no program-argument input, so its `main(args)` receives
-an empty vector. Hosted function arguments are a separate numeric call interface.
+In **Repository examples**, enter one program argument per line. Run passes
+each nonempty line to `main(args)`, preserving spaces and quotes. Clear the
+field to use the program defaults. For example, run Audio Mixer with an empty
+field and then with `0.25` to compare the clipped counts. To use standard input
+in Log Analyzer, replace all arguments with `--stdin` and edit **Standard input**.
+
+The execution API accepts an `arguments` array, including empty arguments and
+UTF-8 text with newlines. Hosted function calls have separate numeric inputs.
 
 ## Live previews
 

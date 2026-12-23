@@ -25,19 +25,12 @@ private async fn capture(
     &&args: Vector<String>
 ) -> String throw ComparisonError {
     try {
-        let process = Process::spawn(program, args)?;
-        process.close_input()?;
-        var output: Vector<u8> = [];
-        while {
-            match await process.read(4096)? {
-                .Data(bytes) => output.append(bytes),
-                .End => break,
-            }
-        }
-        let status = await process.wait()?;
-        if status != 0 =>
-            throw ComparisonError { message: f"'{program}' exited with status {status}" };
-        return String::from_utf8(output)?;
+        let result = await Process::capture(f"{program}", &&args, "", 65536)?;
+        if result.status != 0 =>
+            throw ComparisonError { message: f"'{program}' exited with status {result.status}" };
+        if result.stdout_truncated =>
+            throw ComparisonError { message: f"'{program}' exceeded the sample size limit" };
+        return String::from_utf8(result.stdout)?;
     } catch {
         ProcessError(.System(code)) => throw ComparisonError {
             message: f"running '{program}': system error {code}"

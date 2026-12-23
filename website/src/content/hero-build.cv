@@ -1,11 +1,13 @@
 import std::build using project;
 
 project({
-    targets: [{
-        name: "hello",
-        kind: .Executable,
-        sources: ["main.cv"],
-        ...
-    }],
+    targets: [
+        {
+            name: "hello",
+            kind: .Executable,
+            sources: ["main.cv"],
+            ...
+        }
+    ],
     ...
 })?;

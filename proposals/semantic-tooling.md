@@ -13,8 +13,8 @@ or declining a change.
 
 The [analysis API](../crafts/carven/std/analysis.cv) supports project scans,
 overlays, inspection, edit previews and checks against selected entries.
-The [visibility review](../tools/review/visibility.cv) exercises both build
-profiles. The [validation tool](../tools/review/validate.cv) compares the
+The [visibility review](../scripts/review/visibility.cv) exercises both build
+profiles. The [validation tool](../scripts/review/validate.cv) compares the
 original and proposed sources. Use these consumers and the existing CLI
 reports as baselines for deciding which evidence should travel with a change.
 

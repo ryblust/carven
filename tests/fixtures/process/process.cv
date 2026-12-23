@@ -29,6 +29,18 @@ private fn expect_system_error(
 }
 
 private async fn main(args) throw FileError + ProcessError + VerificationError {
+    if args.length() == 1 && args[0] == "large" {
+        // Write more than either pipe holds before switching to the other stream.
+        var chunk: String = "0123456789abcdef";
+        for i in 0..10 {
+            chunk = f"{chunk}{chunk}";
+        }
+        for i in 0..32 {
+            eprint(chunk);
+        }
+        print("done");
+        return;
+    }
     if args.length() == 1 && args[0] == "pipe" {
         print(read_text("location")?);
         exit(127);
@@ -59,6 +71,41 @@ private async fn main(args) throw FileError + ProcessError + VerificationError {
     }
     expect(await piped.wait()? == 127, "a real exit 127 must not be a launch failure")?;
     expect(str::from_utf8_unchecked(bytes) == "child", "piped child used the wrong directory")?;
+
+    let capture = await Process::capture(f"{child}", ["child", "capture"], "child", 64)?;
+    expect(
+        capture.status == 23 && !capture.stdout_truncated && !capture.stderr_truncated,
+        "capture must keep the exit code and both streams"
+    )?;
+    expect(
+        str::from_utf8_unchecked(capture.stdout) == "out capture child|"
+        && str::from_utf8_unchecked(capture.stderr) == "err capture child|",
+        "mixed capture streams"
+    )?;
+    let limited = await Process::capture(f"{child}", ["large"], "", 4)?;
+    expect(
+        limited.status == 0
+        && limited.stderr_truncated
+        && !limited.stdout_truncated
+        && str::from_utf8_unchecked(limited.stderr) == "0123"
+        && str::from_utf8_unchecked(limited.stdout) == "done",
+        "drain after truncation"
+    )?;
+    let redirected = Process::spawn_with(
+        child,
+        ["child", "async"],
+        {
+            directory: "child",
+            stdout: "async.out",
+            stderr: "async.err",
+        }
+    )?;
+    expect(
+        await redirected.wait()? == 23
+        && read_text("async.out")? == "out async child|"
+        && read_text("async.err")? == "err async child|",
+        "asynchronous redirection"
+    )?;
 
     let independent = ProcessGroup::new();
     let group = ProcessGroup::new();

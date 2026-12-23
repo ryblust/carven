@@ -2,22 +2,85 @@
 
 [简体中文](README.zh-CN.md) · [Learn](docs/learn/README.md) · [Documentation](docs/README.md) · [Examples](examples/README.md) · [Roadmap](docs/development/roadmap.md)
 
-Carven is a language for scripts, native programs and libraries that work
-with C++. You can run a source file in the interpreter, then compile it
-to C++ for a native build. Carven's own compiler and build scripts use
-the same language.
+Carven is a higher-level language for writing native programs with the C++
+libraries and tools you already use. Run a script as you edit it, then compile
+the same source to C++. For rules that need to change while an application
+is running, embed the Carven runtime in a C++ host. The host keeps the state
+and can replace the rules.
 
-Two ideas shape how you write Carven.
+Someone writing a first script should have access to the same tools as a
+standard library author. In Carven you can tell from a call whether a function
+may change the value you pass in. Once you know how to write a loop, you can
+also ask the compiler to walk a type’s fields and generate code for each one.
 
-**The call site shows who can do what.** Pass `text` to let a function
-read a string, `&text` to let it modify the string, or `&&text` to give
-it ownership. The variable's type stays `String`. In `read_text(path)?`,
-the `?` tells you the caller propagates a read failure.
+## Update a player’s score
 
-**Metaprogramming is still programming.** The same function can process a
-string at compile time or at run time. A library can use ordinary loops
-and conditions to inspect the fields of a type and decide how to encode
-each one. See the [design principles](docs/development/principles.md).
+Give Ada two points, then print each field in her player record.
+Save this program as `score.cv` in an empty directory.
+
+```carven run
+import std::meta using { meta, field }
+
+struct Player {
+    name: String,
+    score: i32,
+}
+
+fn award(&player: Player, points: i32) {
+    player.score += points;
+}
+
+fn show<T>(value: T) {
+    const for member in meta<T>().fields {
+        println(f"{member.name}: {field(value, member)}");
+    }
+}
+
+var player = Player { name: "Ada", score: 40 };
+award(&player, 2);
+show(player);
+```
+
+After you [install Carven](#install), run the file first with the interpreter
+and then as a native program.
+
+```sh
+carven interpret score.cv
+carven run score.cv
+```
+
+Both commands print the same result.
+
+```text
+name: Ada
+score: 42
+```
+
+`award(&player, 2)` lets the function update the score. `show(player)`
+gives the function read access. Both calls use the same `Player` value.
+
+In `show`, the compiler expands the `const for` loop once per field.
+At run time, `field` reads the current value of each field. Try adding
+`level: i32,` to `Player` and `level: 3` to the initializer. Run the
+program again. The same `show` function now prints `level: 3` too.
+
+Run `carven compile score.cv --stdout` and look for `(value).score` in the
+generated C++. That line reads the score after the compiler has expanded
+the loop.
+
+In the [live update example](docs/interop/hosting.md), C++ keeps the game
+state while Carven computes the score. The host replaces `points + 10` with
+`points * 2` during play. With the same input of 100, a call submitted before
+the update returns 110 and one submitted afterwards returns 200.
+
+For a gentler introduction, start with [your first program](docs/learn/first-program.md).
+To see how a library uses [static reflection](docs/language/reflection.md),
+explore the [configuration parser](examples/config_inspector/options.cv).
+
+Carven’s compiler and build scripts are themselves written in Carven.
+The [design principles](docs/development/principles.md) explain how Carven
+makes ownership transfers, failure handling and the cost of abstractions
+visible to readers.
 
 ## Install
 
@@ -30,40 +93,6 @@ See [installation and VS Code setup](docs/toolchain/install.md) for platform
 requirements. To build the compiler from source, follow the
 [bootstrap guide](docs/development/README.md).
 
-## Run a program
-
-Save this as `hello.cv` in an empty directory. Open a terminal there.
-
-```carven run
-import std::ascii using is_digit;
-
-const fn digits(text: str) -> String {
-    var result = String {};
-    for ch in text.chars {
-        if is_digit(ch) => result.push(ch);
-    }
-    return result;
-}
-
-const code = digits("B4-2");
-println(code);
-```
-
-The first command interprets the file. The second builds and runs a native
-program. Each prints `42`.
-
-```sh
-carven interpret hello.cv
-carven run hello.cv
-```
-
-The loop collects the ASCII digits in `B4-2`. The `const fn` declaration
-allows compile-time calls. The `const code` binding requires one. Change
-it to `let code` to run the same loop at run time.
-
-Continue with [your first program](docs/learn/first-program.md) or try
-[classifying characters at compile time](docs/learn/tokens.md).
-
 ## Start a project
 
 ```sh
@@ -73,7 +102,7 @@ carven run
 ```
 
 The new project prints `Hello, Carven!`. Replace `src/main.cv` with the
-contents of `hello.cv` above and run `carven run` again to print `42`.
+contents of `score.cv` above and run `carven run` again to print the player record.
 The [build script](docs/toolchain/projects.md) names the entry file.
 Imports bring in the other modules.
 

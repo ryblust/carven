@@ -343,60 +343,6 @@ async fn main() {
     println(f"compile time: {preview}; runtime: {await run_one()}");
 }
 `,
-  audioMixer: `import std::simd.floats using { float_block_count, load_floats }
-
-enum MixError {
-    Length,
-    NonFinite
-}
-
-struct Mix {
-    samples: Vector<f32>,
-    clipped: usize,
-    peak: f32
-}
-
-const fn mix(voice: [f32], music: [f32]) -> Mix throw MixError {
-    if voice.length() != music.length() => throw MixError::Length;
-
-    var result: Mix = {};
-    result.samples.reserve(voice.length());
-
-    for index in 0..float_block_count(voice) {
-        let left = load_floats(voice, index * 8);
-        let right = load_floats(music, index * 8);
-        let combined = left.value + right.value * 0.5;
-
-        if ((~combined.is_finite()) & left.active).any() => throw MixError::NonFinite;
-
-        result.clipped += ((combined.abs() > 1.0) & left.active).count();
-        let samples = combined.clamp(-1.0, 1.0).to_array();
-
-        for lane in 0..left.length {
-            result.samples.push(samples[lane]);
-            result.peak = result.peak.max(samples[lane].abs());
-        }
-    }
-
-    return result;
-}
-
-const voice: [f32; 9] = [0.5; 9];
-const music: [f32; 9] = [0.25, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
-const preview = mix(voice, music)?;
-
-const test "clip only active lanes, including the final sample" {
-    check(preview.samples.length() == 9);
-    check(preview.clipped == 1 && preview.samples[8] == 1.0);
-}
-
-let output = mix(voice, music)?;
-println(f"samples={output.samples.length()} clipped={output.clipped} peak={output.peak:.2f}");
-
-println(
-    f"first={output.samples[0]:.3f} second={output.samples[1]:.3f} last={output.samples[8]:.3f}"
-);
-`,
   closurePolicy: `fn apply<T, U>(value: T, transform: fn(T) -> U) -> U => transform(value);
 const fn quote(fee: i32) => [fee](amount: i32) => amount + fee;
 

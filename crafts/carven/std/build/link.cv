@@ -10,16 +10,15 @@ import std::build using { BuildError, BuildProfile }
 import std::collections using Lookup;
 import std::fs using {
     FileError,
-    create_directory_new,
+    TemporaryDirectory,
     filename,
     join,
     parent,
-    remove,
     rename_replace,
     status,
     write_text_atomic
 }
-import std::process using { available_parallelism, environment_set, process_id }
+import std::process using { available_parallelism, environment_set }
 import std::utf using { contains, ends_with, starts_with }
 
 private const fn apple_thin_cache(cxx: str, state: str) -> String {
@@ -220,27 +219,6 @@ private const fn run_product(
     }
 }
 
-// Keep the basename (including the platform suffix) and reserve a fresh
-// directory beside the output. An archiver must never see the previous members.
-private const fn link_directory(output: str) -> String throw FileError + BuildError {
-    for i in 0..8 {
-        let path = join(parent(output), f".carven-link-{process_id()}-{i}");
-        if create_directory_new(path)? => return path;
-    }
-    throw BuildError {
-        message: f"cannot stage '{output}'",
-        ...
-    };
-}
-
-private const fn discard(path: str) {
-    try {
-        remove(path)?;
-    } catch {
-        FileError(_) => {},
-    }
-}
-
 // Link state is owned by this resolved product, independent of generated source.
 const fn build_product(
     command: LinkCommand,
@@ -266,18 +244,9 @@ const fn build_product(
     }
     progress.link(archive);
     try {
-        let scratch = link_directory(output)?;
-        let pending = join(scratch, filename(output));
-        try {
-            run_product(command, slots, archive, pending, output)?;
-        } catch {
-            BuildError(_) => {
-                discard(pending);
-                discard(scratch);
-                rethrow;
-            },
-        }
-        discard(scratch);
+        // Keep the basename and publish by rename on the same filesystem.
+        let scratch = TemporaryDirectory::create_in(parent(output))?;
+        run_product(command, slots, archive, join(scratch.path(), filename(output)), output)?;
         record_output(target.layout, output)?;
         // The old receipt includes the output signature, so replacement
         // invalidates it even if publishing the new receipt is interrupted.

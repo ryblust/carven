@@ -385,6 +385,29 @@ describe('Homepage and Playground navigation', () => {
   });
 });
 
+it('passes edited lines to main(args) and restores the project arguments on reset', async () => {
+  const host = await mountPlayground('/#example=config-inspector');
+  const args = host.querySelector<HTMLTextAreaElement>('[aria-label="Program arguments"]')!;
+  const preset = args.value;
+  expect(preset).toContain('fullscreen=true');
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+      args,
+      'width=1600\ntitle=My Game',
+    );
+    args.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const run = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Run')!;
+  await act(async () => run.click());
+  expect(JSON.parse(host.querySelector('.playground-result-body')!.textContent!)).toMatchObject({
+    width: 1600,
+    title: 'My Game',
+    fullscreen: false,
+  });
+  await act(() => host.querySelector<HTMLButtonElement>('[title="Reset project"]')!.click());
+  expect(args.value).toBe(preset);
+});
+
 it('updates the hosted pricing preview from edited source and tests that same helper', async () => {
   const host = await mountPage(() => <Playground locale="en" />, '/#example=pricing-preview');
   await act(async () => {

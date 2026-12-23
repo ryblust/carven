@@ -56,12 +56,33 @@ Use a separate output directory for each target. Regenerate after moving the SDK
 
 ## Replaying the consumers
 
-Run in the checkout with Python 3, a native compiler, CMake with Ninja and
-Xmake available. Each replay uses a temporary copy outside the source tree.
+Run the [replays](replay/) from the repository root with a matching Carven
+interpreter. Set `CARVEN_PREFIX` to the absolute path of the SDK under test.
+CI uses the checkout compiler as the driver and a relocated SDK as the
+consumer would. Each replay prints its own temporary path and explicitly checks cleanup
+on success. Call `keep()` on the directory when debugging a replay.
 
 ```sh
-python3 tests/integration/manifest.py "$prefix"
-python3 tests/integration/cmake/verify.py "$prefix"
-python3 tests/integration/xmake/verify.py "$prefix"
-python3 tests/integration/hosting/verify.py "$prefix"
+export CARVEN_PREFIX="/path/to/installed toolchain"
+carven interpret tests/integration/replay/manifest.cv
+carven interpret tests/integration/replay/hosting.cv
+carven interpret tests/integration/replay/cmake.cv
+carven interpret tests/integration/replay/xmake.cv
 ```
+
+The CMake and Xmake replays require their respective tools and a native C++
+compiler. CMake uses Ninja. Run each replay independently. The external
+projects contain only the files a consumer needs.
+
+To compare a package with the installation that produced it, keep the
+`.sha256` file next to the archive. Run this check with the system tar
+and either `shasum` on macOS or `sha256sum` on Linux and Windows (Git Bash).
+
+```sh
+carven interpret tests/integration/replay/archive.cv -- carven.tar.gz "/path/to/installed toolchain"
+```
+
+The check reads the archive independently of the installer. It verifies
+the checksum and compares the license, installation marker and every Craft
+source, including hidden files. The other replays exercise the unpacked
+binaries, native headers and build integrations.

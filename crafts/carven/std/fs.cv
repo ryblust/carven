@@ -151,6 +151,43 @@ const fn native_files(scan: DirectoryScan) -> Lookup<Vector<String>> throw FileE
     return .Found((&result).take_paths());
 }
 
+private import(cpp) const fn reserve_directory(
+    parent: str
+) -> (i32, fs::Temporary) = ::carven::standard::fs::temporary;
+
+private import(cpp) const fn temporary_path(
+    native: fs::Temporary
+) -> String = ::carven::standard::fs::temporary_path;
+
+// Copies share one directory. The last handle attempts cleanup unless any copy calls keep().
+export class TemporaryDirectory {
+    native: fs::Temporary,
+
+    // Exclusively creates a directory under the system temporary directory.
+    const fn create() -> TemporaryDirectory throw FileError =>
+        TemporaryDirectory::create_in("")?;
+
+    // The parent must exist. An empty path selects the system temporary directory.
+    const fn create_in(parent: str) -> TemporaryDirectory throw FileError {
+        let (code, handle) = reserve_directory(parent);
+        checked(code, .CreateDirectories, parent)?;
+        return { native: &&handle };
+    }
+
+    // The absolute path stays available after close() or keep().
+    const fn path(self) -> String => temporary_path(self.native);
+
+    // Removes the tree now and reports cleanup errors. Repeated calls have no effect.
+    const fn close(self) throw FileError {
+        checked(fs::cleanup(self.native) as i32, .Remove, self.path())?;
+    }
+
+    // Leaves the directory and its contents on disk, including after close().
+    const fn keep(self) {
+        fs::keep(self.native);
+    }
+}
+
 // Copies share a cursor. Closing any copy closes the file for all of them.
 export class FileReader {
     native: fs::Reader,

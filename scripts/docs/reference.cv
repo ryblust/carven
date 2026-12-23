@@ -226,7 +226,7 @@ private async fn main(args) throw FileError + ReferenceError + AnalysisError {
             remove(path)?;
         }
     }
-    if !current => throw ReferenceError { "Run carven interpret reference.cv" };
+    if !current => throw ReferenceError { "Run carven interpret scripts/docs/reference.cv" };
     println(
         f"{modules.length()} modules, {symbols.length()} declarations, {library.diagnostics.length()} diagnostic codes"
     );

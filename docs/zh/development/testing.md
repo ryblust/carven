@@ -36,11 +36,15 @@ build/release/bin/cpp-codegen.test build/release/bin/carven pipeline
 
 验证语言特性时，对照它支持的执行方式，检查编译期、解释执行和原生程序的行为是否一致。检查产品、工具、Craft、示例、测试及内嵌源码中的用法。只有当测试依赖特殊写法时才保留它。检查输入过程中的补全、悬停、导航、无关错误之后的诊断和撤回后的恢复。
 
-[完成自举](README.md)后，在仓库根目录运行 `build/release/bin/carven interpret tests/run.cv`。原生代码变更还应在安装 clang-tidy 后运行 `carven run --release clang_tidy.cv -- --all --release --warnings-as-errors`，并用独立的调用程序验证公开头文件。
+[完成自举](README.md)后，在仓库根目录运行 `build/release/bin/carven interpret tests/run.cv`。原生代码变更还应在安装 clang-tidy 后运行 `carven run --release scripts/review/tidy.cv -- --all --release --warnings-as-errors`，并用独立的调用程序验证公开头文件。
 
 ## 测量性能变化
 
 在 [benchmarks](../../../benchmarks/) 目录运行 `carven interpret run.cv -- --help`。固定工具链、处理器、输入、构建配置和并发上限。先确认两边得到相同的结果或拒绝原因。交替测量两版，分别报告首次运行、预热后再次运行和编辑后的耗时。同时记录内存、代码体积和编译成本。在完整任务中复核局部收益。
+
+用同一份程序重复测量，先看测量本身的波动。若差异与波动相近，增加轮数，并报告无法区分的结果。`compiler` 的单次自举和首次构建可以用来定位耗时，判断回归还需要独立复测。
+
+跨语言比较要说明调度、分配和输入转换是否计时。例如异步基准的 `join2` 中，Tokio 每轮创建两个独立任务，Carven 和 C++ 直接组合两个操作。这个数字反映两种调度方式的总成本，不能用来比较语言本身的快慢。
 
 ## 保留可复现的记录
 

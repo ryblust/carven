@@ -54,7 +54,7 @@ or module search paths.
 ## Verify an installation
 
 The [sample](CMakeLists.txt) exercises all three entry modes. Its
-Python 3 replay uses Ninja in a temporary copy with an invalid Craft build
+[Carven replay](../replay/cmake.cv) uses Ninja in a temporary copy with an invalid Craft build
 script. It also checks source and header edits, module additions and removals,
 failure recovery and repair of generated files.
 
@@ -63,5 +63,5 @@ cmake -S tests/integration/cmake -B build/client -DCMAKE_PREFIX_PATH=/path/to/ca
 cmake --build build/client
 ctest --test-dir build/client --output-on-failure
 
-python3 tests/integration/cmake/verify.py /path/to/carven
+CARVEN_PREFIX=/path/to/carven carven interpret tests/integration/replay/cmake.cv
 ```

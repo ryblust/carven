@@ -1,4 +1,4 @@
-import tools.setup.xclang using { XclangError, stage_development_bundle }
+import .xclang using { XclangError, stage_development_bundle }
 import std::compiler.installation using { ToolchainLayoutError, root }
 import std::fs using {
     FileError,
@@ -125,7 +125,9 @@ private const fn stage_compiler(
 
 private const fn main(args) throw FileError + ProcessError + BootstrapError {
     if args.length() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        println("Usage: carven interpret bootstrap.cv -- [--xclang-archive PATH.tar.xz]");
+        println(
+            "Usage: carven interpret scripts/toolchain/bootstrap.cv -- [--xclang-archive PATH.tar.xz]"
+        );
         println(
             "Run at the checkout root with an installed seed that supports the current sources."
         );
@@ -134,12 +136,15 @@ private const fn main(args) throw FileError + ProcessError + BootstrapError {
     let xclang_archive: String = match args.length() {
         0 => "",
         2 if args[0] == "--xclang-archive" && !args[1].is_empty() => args[1],
-        _ => throw BootstrapError { message: "usage: bootstrap.cv [--xclang-archive PATH.tar.xz]" },
+        _ => throw BootstrapError {
+            message: "usage: scripts/toolchain/bootstrap.cv [--xclang-archive PATH.tar.xz]"
+        },
     };
     try {
         let checkout = canonical(".")?;
-        if status(join(checkout, "src/carven.cv"))? != .File =>
-            throw BootstrapError { message: "run bootstrap.cv from the repository root" };
+        if status(join(checkout, "src/carven.cv"))? != .File => throw BootstrapError {
+            message: "run scripts/toolchain/bootstrap.cv from the repository root"
+        };
         let workspace = join(checkout, "build/bootstrap/workspace");
         create_directories(workspace)?;
         if canonical(workspace)? != workspace => throw BootstrapError {
@@ -159,7 +164,7 @@ private const fn main(args) throw FileError + ProcessError + BootstrapError {
         };
         let destination = join(checkout, "build/release/bin");
         if producer == resolve(join(destination, f"carven{suffix}"))? => throw BootstrapError {
-            message: "interpret bootstrap.cv with the installed compiler, not the compiler being replaced"
+            message: "interpret scripts/toolchain/bootstrap.cv with the installed compiler, not the compiler being replaced"
         };
 
         let sdk = try {

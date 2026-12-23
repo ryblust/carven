@@ -1,3 +1,4 @@
+import .platform using hashes;
 import std::ascii using is_digit;
 import std::collections using HashSet;
 import std::compiler.installation using compiler;
@@ -95,7 +96,7 @@ private const fn tree(path: str) -> Vector<String> throw FileError =>
     })?;
 
 private const fn sources() -> Vector<String> throw FileError {
-    var result: Vector<String> = ["build.cv"];
+    var result: Vector<String> = ["build.cv", "LICENSE"];
     for dir in ["src", "crafts/carven"] {
         for path in tree(dir)? {
             if ends_with(path, ".cv") || ends_with(path, ".cpp") || ends_with(path, ".hpp") =>
@@ -306,12 +307,6 @@ private const fn collect(
     }
 }
 
-private const fn hashes(base: str, names: [String], dest: str) throw SeedError + ProcessError {
-    var args: Vector<String> = ["-a", "256", "--"];
-    args.append(names);
-    invoke("/usr/bin/shasum", args, base, dest)?;
-}
-
 private const fn generate() throw FileError + ProcessError + SeedError {
     let checkout = canonical(".")?;
     let work = canonical(stage)?;
@@ -324,7 +319,10 @@ private const fn generate() throw FileError + ProcessError + SeedError {
     for path in paths {
         let staged = join(snapshot, path);
         copy(path, staged)?;
-        if starts_with(path, "crafts/") || ends_with(path, ".hpp") || ends_with(path, ".cpp") =>
+        if path == "LICENSE"
+            || starts_with(path, "crafts/")
+            || ends_with(path, ".hpp")
+            || ends_with(path, ".cpp") =>
             copy(staged, join(package, path))?;
     }
     let producer = join(snapshot, "bin/carven");
@@ -336,25 +334,34 @@ private const fn generate() throw FileError + ProcessError + SeedError {
     collect(snapshot, package, inputs)?;
     var originals = paths;
     originals.push("bin/carven");
-    hashes(snapshot, originals, join(package, "SOURCE.sha256"))?;
+    require(
+        !hashes(originals, snapshot, join(package, "SOURCE.sha256"))?.is_empty(),
+        "cannot hash snapshot"
+    )?;
     var members: Vector<String> = [];
     for path in tree(package)? {
         members.push(relative(path, f"{package}/")?);
     }
-    hashes(package, members, join(package, "SHA256SUMS"))?;
+    require(
+        !hashes(members, package, join(package, "SHA256SUMS"))?.is_empty(),
+        "cannot hash package"
+    )?;
     require(revisions(sources()?)? == before, "compiler sources changed during export")?;
     require(rename_new(package, output)?, f"refusing to replace {output}")?;
 }
 
 private const fn main(args) throw FileError + SeedError {
     if args.length() == 1 && args[0] == "--help" {
-        println("Usage: carven interpret seed.cv");
+        println("Usage: carven interpret scripts/toolchain/seed.cv");
         println("Export the macOS compiler C++ source package to a new build/seed directory.");
         return;
     }
-    require(args.is_empty(), "usage: carven interpret seed.cv")?;
+    require(args.is_empty(), "usage: carven interpret scripts/toolchain/seed.cv")?;
     require(operating_system() == .MacOS, "seed export currently supports macOS")?;
-    require(status("src/carven.cv")? == .File, "run seed.cv from the repository root")?;
+    require(
+        status("src/carven.cv")? == .File,
+        "run scripts/toolchain/seed.cv from the repository root"
+    )?;
     create_directories("build")?;
     require(link_status("build")? == .Directory, "expected a local build directory")?;
     require(link_status(output)? == .Missing, f"refusing to replace {output}")?;

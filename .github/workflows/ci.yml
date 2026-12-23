@@ -70,9 +70,9 @@ jobs:
           CARVEN_SEED_SHA256: ${{ vars.CARVEN_SEED_SHA256 }}
         run: python .github/stage0.py "${{ matrix.host }}" "${{ matrix.target }}"
       - name: Bootstrap the checkout
-        run: '"$RUNNER_TEMP/stage0/bin/carven" interpret bootstrap.cv -- --xclang-archive "$RUNNER_TEMP/xclang.tar.xz"'
+        run: '"$RUNNER_TEMP/stage0/bin/carven" interpret scripts/toolchain/bootstrap.cv -- --xclang-archive "$RUNNER_TEMP/xclang.tar.xz"'
       - name: Check the generated reference
-        run: build/release/bin/carven interpret reference.cv -- --check
+        run: build/release/bin/carven interpret scripts/docs/reference.cv -- --check
       - name: Run the complete POSIX driver, including archive and relocation
         if: runner.os != 'Windows'
         run: build/release/bin/carven interpret tests/run.cv
@@ -87,38 +87,40 @@ jobs:
           build/release/bin/carven.exe interpret tests/toolchain/installation.cv
           build/release/bin/carven.exe test --release compiler-checks
           New-Item -ItemType Directory -Force "$dir/relocated toolchain"
-          build/release/bin/carven.exe interpret install.cv -- "$dir/installed toolchain"
-          build/release/bin/carven.exe interpret install.cv -- "$dir/installed toolchain"
-          build/release/bin/carven.exe interpret install.cv -- --archive $archive
+          build/release/bin/carven.exe interpret scripts/toolchain/install.cv -- "$dir/installed toolchain"
+          build/release/bin/carven.exe interpret scripts/toolchain/install.cv -- "$dir/installed toolchain"
+          build/release/bin/carven.exe interpret scripts/toolchain/install.cv -- --archive $archive
           tar -xzf $archive -C "$dir/relocated toolchain"
       - name: Check the archive and external clients
         run: |
           dir=build/tests/toolchain
-          sdk="$PWD/$dir/relocated toolchain"
-          python tests/integration/archive.py "$dir/carven-toolchain.tar.gz" "$dir/installed toolchain"
-          "$sdk/bin/carven" interpret reference.cv -- --check
-          python tests/integration/manifest.py "$sdk"
-          python tests/integration/hosting/verify.py "$sdk"
+          export CARVEN_PREFIX="$PWD/$dir/relocated toolchain"
+          build/release/bin/carven interpret tests/integration/replay/archive.cv -- "$dir/carven-toolchain.tar.gz" "$dir/installed toolchain"
+          "$CARVEN_PREFIX/bin/carven" interpret scripts/docs/reference.cv -- --check
+          build/release/bin/carven interpret tests/integration/replay/manifest.cv
+          build/release/bin/carven interpret tests/integration/replay/hosting.cv
       - name: Bootstrap a clean checkout using only the relocated SDK
         run: |
           sdk="$PWD/build/tests/toolchain/relocated toolchain"
           rebuild=$(mktemp -d)
           git archive HEAD | tar -xf - -C "$rebuild"
           cd "$rebuild"
-          "$sdk/bin/carven" interpret bootstrap.cv
+          "$sdk/bin/carven" interpret scripts/toolchain/bootstrap.cv
       - uses: xmake-io/github-action-setup-xmake@v1
         if: runner.os == 'macOS'
       - name: Check CMake and Xmake consumers
         if: runner.os == 'macOS'
         run: |
-          sdk="$PWD/build/tests/toolchain/relocated toolchain"
-          python tests/integration/cmake/verify.py "$sdk"
-          python tests/integration/xmake/verify.py "$sdk"
+          export CARVEN_PREFIX="$PWD/build/tests/toolchain/relocated toolchain"
+          build/release/bin/carven interpret tests/integration/replay/cmake.cv
+          build/release/bin/carven interpret tests/integration/replay/xmake.cv
       - name: Export the next source seed
         if: runner.os == 'macOS'
         run: |
-          build/release/bin/carven test seed.cv
-          build/release/bin/carven interpret seed.cv
+          build/release/bin/carven test scripts/toolchain/seed.cv
+          build/release/bin/carven interpret scripts/toolchain/seed.cv
+          cmp LICENSE build/seed/LICENSE
+          (cd build/seed && shasum -a 256 -c SHA256SUMS > /dev/null)
           COPYFILE_DISABLE=1 tar -czf build/carven-seed.tar.gz -C build/seed .
           (cd build && shasum -a 256 carven-seed.tar.gz > carven-seed.tar.gz.sha256)
       - uses: actions/upload-artifact@v7
@@ -141,12 +143,21 @@ jobs:
           version: '34'
       - name: Build and test the browser compiler
         if: runner.os == 'macOS'
+        env:
+          BASE_PATH: /${{ github.event.repository.name }}/
+          SITE_URL: https://${{ github.repository_owner }}.github.io
         run: |
           pnpm --dir website install --frozen-lockfile
-          build/release/bin/carven interpret website.cv
+          build/release/bin/carven interpret scripts/docs/website.cv
           pnpm --dir website build
           pnpm --dir website check:links
           pnpm --dir website test
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: website
+          path: website/dist/client/
+          if-no-files-found: error
       - name: Name the verified distribution for its host
         run: |
           cd build/tests/toolchain

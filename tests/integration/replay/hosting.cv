@@ -1,0 +1,59 @@
+import .work using { binary, changed, fixture, prefix, run, workspace }
+import std::fs using { FileError, join, read_text, write_text }
+import std::process using { Process, ProcessError }
+import std::time using { TimeRangeError, Timeout, timeout }
+import std::utf using { UTF8Error, contains }
+
+private fn versions(original: String) -> [(str, String, str); 4] {
+    let field = changed(original, "documents: Vector", "refs: Vector");
+    let failure = changed(original, "code: i32", "status: i32");
+    return [
+        ("baseline", original, ""),
+        (
+            "field",
+            changed(field, "selection.documents", "selection.refs"),
+            "source replacement changes the compiled entry: selected"
+        ),
+        (
+            "failure field",
+            changed(failure, "error.code", "error.status"),
+            "host binding does not match the native declaration: tests.interop.hosting.document_pair.read"
+        ),
+        ("withdrawn", original, ""),
+    ];
+}
+
+private async fn main() throw FileError + ProcessError + TimeRangeError {
+    let sdk = prefix()?;
+    let directory = workspace("hosting")?;
+    let root = directory.path();
+    let project = fixture(root, "hosting")?;
+    run(project, binary(sdk, "bin/carven"), ["build", "--release", "-j", "2"])?;
+    let program = binary(project, "build/release/bin/pair");
+    let update = join(project, "tests/interop/hosting/document_pair_updated.cv");
+    let original = read_text(update)?;
+    let cases = versions(original);
+    for (name, source, reason) in cases {
+        write_text(update, source)?;
+        let result = try {
+            await timeout(Process::capture(f"{program}", [], f"{project}", 65536), 30s)?
+        } catch {
+            Timeout(_) => assert(false, f"{name} timed out"),
+        };
+        assert(!result.stdout_truncated && !result.stderr_truncated, "unexpected host output size");
+        let code = result.status;
+        let (output, error) = try {
+            (String::from_utf8(result.stdout)?, String::from_utf8(result.stderr)?)
+        } catch {
+            UTF8Error(_) => assert(false, "invalid host output"),
+        };
+        let ok = if reason.is_empty() {
+            code == 0 && contains(output, "documents: render replaced")
+        } else {
+            code == 1 && contains(error, f"reload error 3: {reason}")
+        };
+        assert(ok, f"{name} exited with {code}\n{output}\n{error}");
+        println(name, if reason.is_empty() { "accepted" } else { reason });
+    }
+    directory.close()?;
+}

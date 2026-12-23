@@ -1,5 +1,5 @@
-import tools.setup.windows using { copy_tree, hashes as windows_hashes, remove_tree, system_tool }
-import tools.setup.xclang using {
+import .platform using { copy_tree, hashes as checksum_files, remove_tree, tar_program }
+import .xclang using {
     XclangError,
     copy_native_bundle,
     digest_marker,
@@ -29,14 +29,7 @@ import std::fs using {
     symlink_new,
     write_text,
 }
-import std::process using {
-    ProcessError,
-    environment,
-    find_executable,
-    operating_system,
-    run,
-    run_with
-}
+import std::process using { ProcessError, environment, find_executable, operating_system, run }
 import std::utf using starts_with;
 
 private const programs = ["carven", "carven-format", "carven-analyzer", "carven-lsp"];
@@ -100,33 +93,14 @@ private const fn command(program: str, arguments: [String]) throw ProcessError +
     if code != 0 => throw install_error(f"{program} failed with status {code}");
 }
 
-// Hash relative paths in the publication directory so relocating a bundle
-// does not change its identity or the names in its checksum file.
 private const fn hashes(
     paths: [String],
     directory: str,
     output: str
 ) -> String throw FileError + ProcessError + InstallError {
-    if operating_system() == .Windows {
-        let contents = windows_hashes(paths, directory, output)?;
-        if contents.is_empty() => throw install_error(f"failed to hash files under {directory}");
-        return contents;
-    }
-    let linux = operating_system() == .Linux;
-    let program = if linux { "/usr/bin/sha256sum" } else { "/usr/bin/shasum" };
-    var arguments: Vector<String> = if linux { ["--"] } else { ["-a", "256", "--"] };
-    arguments.append(paths);
-    let code = run_with(
-        program,
-        arguments,
-        {
-            directory: directory,
-            stdout: output,
-            ...
-        }
-    )?;
-    if code != 0 => throw install_error(f"{program} failed with status {code}. Output: {output}");
-    return read_text(output)?;
+    let contents = checksum_files(paths, directory, output)?;
+    if contents.is_empty() => throw install_error(f"failed to hash files under {directory}");
+    return contents;
 }
 
 private const fn without_slashes(text: str) -> String {
@@ -208,7 +182,7 @@ private const fn prepare_native(
                 copy_native_bundle(prefix, installation.work, stage)?
             } else {
                 throw install_error(
-                    "missing xclang. Run bootstrap.cv with --xclang-archive before installing"
+                    "missing xclang. Run scripts/toolchain/bootstrap.cv with --xclang-archive before installing"
                 );
             }
         }
@@ -253,6 +227,7 @@ private const fn prepare(
     create_directories(join(stage, "bin"))?;
     create_directories(join(stage, "crafts"))?;
     create_directories(join(stage, "lib"))?;
+    copy_file_if_different("LICENSE", join(stage, "LICENSE"))?;
     var executables: Vector<String> = ["0755"];
 
     for name in programs {
@@ -263,15 +238,9 @@ private const fn prepare(
 
     let sdk = join(stage, "crafts/carven");
     let api = join(sdk, "hosting");
-    if windows {
-        if !copy_tree(crafts, sdk)? || !copy_tree(hosting, api)? =>
-            throw install_error(f"cannot stage SDK in {sdk}");
-    } else {
-        command("/bin/chmod", executables)?;
-        // Follow source links while copying: the installed bundle owns actual files.
-        command("/bin/cp", ["-RL", crafts, sdk])?;
-        command("/bin/cp", ["-RL", hosting, api])?;
-    }
+    if !windows => command("/bin/chmod", executables)?;
+    if !copy_tree(crafts, sdk, .Sources)? || !copy_tree(hosting, api, .Sources)? =>
+        throw install_error(f"cannot stage SDK in {sdk}");
     copy_file_if_different(archive_path, join(stage, library))?;
 
     let cmake = join(stage, "share/cmake/Carven");
@@ -298,10 +267,7 @@ private const fn prepare(
         let relative = str::from_utf8_unchecked(
             path.bytes.slice(prefix.byte_length(), path.byte_length())
         );
-        if starts_with(relative, "crafts/")
-            || starts_with(relative, "lib/")
-            || starts_with(relative, "share/") =>
-            permissions.push(path);
+        if !starts_with(relative, "bin/") => permissions.push(path);
         inputs.push(relative);
     }
 
@@ -314,7 +280,7 @@ private const fn prepare(
 
     write_text(
         description,
-        f"{native_installation_prefix}bin=0755\ncrafts=0644\nlib=0644\nshare=0644\n{native_input}{contents}"
+        f"{native_installation_prefix}bin=0755\ncrafts=0644\nlib=0644\nshare=0644\nLICENSE=0644\n{native_input}{contents}"
     )?;
 
     let digest = hashes(
@@ -393,8 +359,7 @@ private const fn rollback(installation: Installation) throw FileError + InstallE
 }
 
 private const fn cleanup(work: str) throw FileError + ProcessError + InstallError {
-    if operating_system() == .Windows => return remove_tree(work)?;
-    command("/bin/rm", ["-rf", work])?;
+    if !remove_tree(work)? => throw install_error(f"cannot remove staging directory {work}");
 }
 
 private fn recover(
@@ -523,9 +488,7 @@ private fn archive(output: str, native_archive: str) throw FileError + ProcessEr
     try {
         prepare(installation)?;
         create_directories(packed_directory)?;
-        let tar = if operating_system() == .Windows { system_tool(
-                "tar.exe"
-            )? } else { "/usr/bin/tar" };
+        let tar = tar_program()?;
         // AppleDouble sidecars appear as extra .cv files to portable archive readers.
         var args: Vector<String> = [];
         if operating_system() == .MacOS => args.push("--no-mac-metadata");
@@ -600,8 +563,12 @@ private fn main(args) throw FileError + ProcessError + InstallError {
         let argument = args[index];
         if argument.is_empty() => throw install_error("installation paths cannot be empty");
         if argument == "--help" || argument == "-h" {
-            println("Usage: carven interpret install.cv -- [PREFIX] [--bin-dir DIR]");
-            println("       carven interpret install.cv -- --archive PATH.tar.gz");
+            println(
+                "Usage: carven interpret scripts/toolchain/install.cv -- [PREFIX] [--bin-dir DIR]"
+            );
+            println(
+                "       carven interpret scripts/toolchain/install.cv -- --archive PATH.tar.gz"
+            );
             println("Packaging: add --xclang-archive PATH.tar.xz to use the pinned host archive.");
             println("Build the tools and Hosting SDK with carven build --release -g distribution.");
             if host == .Windows {

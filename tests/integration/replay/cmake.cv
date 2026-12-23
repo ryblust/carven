@@ -1,0 +1,114 @@
+import .work using { binary, changed, command, fixture, prefix, run, workspace }
+import std::fs using { join, read_text, remove, signature, status, write_text }
+import std::json using JSONValue;
+import std::utf using { contains, ends_with }
+
+private const build: [String; 4] = ["--build", "build", "--parallel", "2"];
+
+private fn check(root: str, label: str, expected: i32) {
+    run(root, "cmake", ["--build", "build", "--parallel", "2", "--target", "native"])?;
+    let actual = run(root, binary(root, "build/native"), [])?;
+    assert(actual == f"{expected}", f"{label}: expected {expected}, found {actual}");
+    println(f"{label}: {actual}");
+}
+
+private fn check_units(path: str) {
+    let db = JSONValue::parse(read_text(path)?)?;
+    for suffix in [
+        "/math/value.cpp",
+        "/std/fs/native.cpp",
+        "/carven/program-entry.cpp",
+        "/carven/test-entry.cpp"
+    ] {
+        var count = 0;
+        for row in db.elements()? {
+            if ends_with(row.get_str("file")?, suffix) => count += 1;
+        }
+        assert(count == 1, f"expected one implementation of {suffix}, got {count}");
+    }
+}
+
+let sdk = prefix()?;
+let directory = workspace("cmake")?;
+let root = directory.path();
+let source = fixture(root, "cmake")?;
+let craft = join(source, "crafts/math");
+let project = join(source, "CMakeLists.txt");
+let config = join(root, "build/configure.log");
+write_text(join(craft, "build.cv"), "invalid project declaration!\n")?;
+let cmakelists = read_text(project)?;
+let marker = r#"file(APPEND "${CMAKE_BINARY_DIR}/configure.log" "configured")"#;
+write_text(project, f"{cmakelists}\n{marker}\n")?;
+run(
+    root,
+    "cmake",
+    [
+        "-G",
+        "Ninja",
+        "-S",
+        source,
+        "-B",
+        "build",
+        f"-DCarven_DIR={sdk}/share/cmake/Carven",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+    ]
+)?;
+run(root, "cmake", build)?;
+println(run(root, "ctest", ["--test-dir", "build", "--output-on-failure"])?);
+check_units(join(root, "build/compile_commands.json"))?;
+
+let exe = binary(root, "build/native");
+let before = signature(exe)?;
+let log = run(root, "cmake", build)?;
+assert(contains(log, "no work to do") && signature(exe)? == before, log);
+println("all targets unchanged");
+
+let bridge = join(source, "bridge.cv");
+let api = join(craft, "api.cv");
+let inputs: [(String, str, str, i32); 4] = [
+    (bridge, "=> answer()", "=> answer() + 2", 44),
+    (api, "+ 2", "+ 3", 43),
+    (join(craft, "value.cpp"), "return initial;", "return initial + 4;", 46),
+    (join(craft, "value.hpp"), "initial = 40", "initial = 7", 9),
+];
+for (path, old, next, expected) in inputs {
+    let original = read_text(path)?;
+    let configured = read_text(config)?;
+    let native = ends_with(path, ".cpp") || ends_with(path, ".hpp");
+    if native => write_text(join(craft, "build.cv"), "still invalid!\n")?;
+    write_text(path, changed(original, old, next))?;
+    check(root, path, expected)?;
+    write_text(path, original)?;
+    check(root, f"restored {path}", 42)?;
+    if native => assert(read_text(config)? == configured, "native edits reconfigured Carven");
+}
+
+let valid = read_text(api)?;
+write_text(api, changed(valid, "raw() + 2", "missing() + 2"))?;
+command(root, "cmake", build, "unknown function name 'missing'")?;
+write_text(api, valid)?;
+check(root, "restored invalid source", 42)?;
+
+let extra = join(source, "offset.cv");
+let original = read_text(bridge)?;
+let addition = changed(original, "=> answer()", "=> answer() + offset()");
+write_text(extra, "fn offset() -> i32 => 5;\n")?;
+write_text(bridge, f"import .offset using offset;\n{addition}")?;
+check(root, "added module", 47)?;
+write_text(extra, "fn offset() -> i32 => 6;\n")?;
+check(root, "edited new module", 48)?;
+write_text(bridge, original)?;
+remove(extra)?;
+check(root, "removed module", 42)?;
+let units = join(root, "build/carven/bridge/generated/modules");
+assert(status(join(units, "offset.cpp"))? == .Missing);
+let generated = join(units, "bridge.cpp");
+write_text(generated, "#error stale generated file\n")?;
+check(root, "repaired overwritten output", 42)?;
+remove(generated)?;
+check(root, "repaired deleted output", 42)?;
+
+write_text(project, changed(read_text(project)?, "NO_ENTRY bridge.cv", "NO_ENTRY main.cpp"))?;
+command(root, "cmake", build, "Expected a .cv root")?;
+println("native file rejected as a Carven root");
+directory.close()?;

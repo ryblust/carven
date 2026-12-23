@@ -30,7 +30,7 @@ carven test --release
 
 For changes to the language or standard library, check existing uses across
 the repository, editor behavior and both languages of the documentation.
-Run `carven interpret reference.cv -- --check` to verify the API reference.
+Run `carven interpret scripts/docs/reference.cv -- --check` to verify the API reference.
 
 ## Build-state recovery
 
@@ -39,6 +39,6 @@ installation and reproduce with a clean build before changing the compiler.
 
 ```sh
 carven clean --release
-carven interpret bootstrap.cv
+carven interpret scripts/toolchain/bootstrap.cv
 build/release/bin/carven interpret tests/run.cv
 ```

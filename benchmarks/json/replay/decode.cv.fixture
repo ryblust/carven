@@ -9,7 +9,7 @@ export const fn probe_decode(bytes: [u8]) -> usize throw JSONParseError + UTF8Er
             .Complete => return size,
             .KeyBegin | .StringBegin => {
                 var decoded = String {};
-                read_string_contents(text.bytes, &state.offset, &state.strings, &decoded)?;
+                read_string_contents(text.bytes, &state.offset, &decoded)?;
                 size += decoded.as_str().byte_length();
             },
             _ => {},

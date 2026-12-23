@@ -1,7 +1,7 @@
+import .concrete using TriviaIndex;
 import .interpolation using { InterpolationData, InterpolationScan }
 import .text using token_at;
 import .token using { Token, TokenKind }
-import .concrete using TriviaIndex;
 import .unit using scan_gap;
 import source.text using { CompileError, Span, byte_span, check_source_size, span_text }
 import std::utf using { UTF8Error, decode_utf8_prefix, validate_utf8 }

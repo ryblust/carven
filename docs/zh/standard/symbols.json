@@ -382,5 +382,13 @@
   "Test context required": "此操作需要在测试中执行",
   "Use contextual case": "可根据上下文省略枚举类型名",
   "Use expression body": "可将函数体写成单个表达式",
-  "Copy excluded by static condition": "静态条件已排除复制操作"
+  "Copy excluded by static condition": "静态条件已排除复制操作",
+  "Copies share one directory. The last handle attempts cleanup unless any copy calls keep().": "所有副本共享一个目录。最后一个句柄释放时尝试清理，除非有副本调用过 keep()。",
+  "Exclusively creates a directory under the system temporary directory.": "在系统临时目录下独占创建一个新目录。",
+  "The parent must exist. An empty path selects the system temporary directory.": "父目录必须存在。传入空路径时使用系统临时目录。",
+  "The absolute path stays available after close() or keep().": "调用 close() 或 keep() 后仍可取得绝对路径。",
+  "Removes the tree now and reports cleanup errors. Repeated calls have no effect.": "立即删除目录及其内容，清理失败时报告错误。清理成功后再次调用没有影响。",
+  "Leaves the directory and its contents on disk, including after close().": "保留目录及其内容。之后调用 close() 也不会删除它们。",
+  "Uses the same directory and stream paths as run_with. Call wait() for the exit status.": "工作目录和输出路径的规则与 run_with 相同。等待 wait() 完成可取得退出状态。",
+  "Closes stdin and drains both streams concurrently. Retains at most limit bytes per stream.": "关闭子进程的标准输入，并发读取标准输出和标准错误。每个流最多保留前 limit 个字节。"
 }

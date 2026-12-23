@@ -6,27 +6,48 @@ Use these conventions when writing Carven, C++ or documentation for this
 repository. See the [design principles](principles.md) to compare approaches
 and the [testing guide](testing.md) to verify your change.
 
+## Organize sources by responsibility
+
+A directory can group related components or hold the files that implement
+one component. Prefer subdirectories in the first case and files in the
+second. Keep an entry point with the contracts, state and operations it
+coordinates. A build plan, a test driver or a fixture can sit beside the
+directories it selects. For example, `benchmarks/build.cv` defines the
+products and `benchmarks/run.cv` runs the suites. Give each workload its
+own directory.
+
+Split a large file when a reader can understand and change an operation
+independently. Identify who owns mutable state, which interface the new
+file needs and which way dependencies run. Keep a single owner for each
+invariant. If both halves need most of each other's private state, revisit
+the boundary. File length alone is a poor reason to split.
+
+Choose a short, descriptive word for a file when practical, including
+`.cv`, `.cpp` and `.hpp`. Use `lower_snake_case` for directories, files,
+functions, fields, variables and constants. Use `UpperCamelCase` for types
+and enum cases. Preserve established acronyms such as `UTF8` and `SIMD`.
+Distinguish IDs, indexes, counts and units. Keep names clear after selective
+import. `JSONValue` and `TOMLValue` can appear together, while `Duration`
+needs no module prefix.
+
 ## Modules and interfaces
 
-- Keep reusable compiler code under `src/`, tool entry points under `tools/`,
-  standard APIs under `crafts/carven/std/` and native support under
-  `crafts/carven/runtime/`. Keep public headers small and self-contained.
-  Keep platform details inside the implementation of each operation.
-- Choose one short, descriptive word for a file when practical. Use the
-  same rule for `.cv`, `.cpp` and `.hpp`. Use `lower_snake_case` for files,
-  functions, fields, variables and constants. Use `UpperCamelCase` for types
-  and enum cases. Keep established acronyms such as `UTF8` and `SIMD`.
-  Distinguish IDs, indexes, counts and units.
-- Group imports by relative module, project module, external Craft and
-  standard library. Sort each group by module path. Import the names used.
-- Use `private` for declarations local to the module, including helpers used
-  by its tests. Leave the qualifier off for sharing inside a project or Craft.
-  Use `export` for other Crafts. Use `import(cpp)` for a C++ implementation
-  or `export(cpp)` for a C++ entry.
-  A program entry used only by its module can be `private fn main`.
-- Use a struct for plain data, a class to maintain invariants or manage
-  lifetimes, and an enum with payloads when each case carries different data. Put
-  algorithms in Carven where existing operations express the behavior.
+- Keep shared compiler code under `src/`, companion tools under `tools/`
+  and maintenance scripts under `scripts/`. Put standard APIs and their
+  providers under `crafts/carven/std/`. Shared runtime support belongs
+  under `crafts/carven/runtime/`, grouped by domain.
+- Group imports by relative module, project module, external Craft,
+  standard library and native headers. Sort independent imports by path.
+  Select the names used. Keep a namespace qualifier where it identifies a
+  native API. Use `as` to disambiguate a local name.
+- Use `private` for declarations local to a module. Omit the qualifier for
+  sharing inside a project or Craft. Use `export` for other Crafts. Choose
+  the C++ direction separately. A `private export(cpp)` entry can expose a
+  callable interface to C++ while keeping the Carven name local.
+- Use a struct for plain data, a class for invariants and lifetimes, and a
+  payload enum when cases carry different data. At a named construction
+  site, use `...` when omitted fields should take their defaults.
+  Keep algorithms in Carven where existing operations express the behavior.
 
 ## Code that explains its effects
 
@@ -51,24 +72,50 @@ recovery options. Keep failures distinct when they need different handlers.
 
 ## Native C++
 
-- Keep generated code, the runtime and ordinary SDK consumers compatible
-  with C++20. Hosting uses C++23. Check for library support before using
-  newer facilities in a shared header.
-- Put declarations in self-contained `.hpp` files. Keep templates and
-  constant definitions visible to their users. Put ordinary implementations
-  in `.cpp` files. Use a trailing return type for named functions.
-- Include the matching interface first, then project, third-party, standard
-  and platform headers. Sort independent includes within each group.
-  Preserve dependencies imposed by macros and native import order.
+### Headers and interfaces
+
+Keep generated code, runtime headers and ordinary SDK consumers compatible
+with C++20. Hosting uses C++23. Check library feature support before using a
+newer facility in a shared header. Verify each public header in a standalone
+consumer without a precompiled header.
+
+Put declarations in self-contained `.hpp` files and ordinary definitions in
+`.cpp` files. Keep template and constant definitions visible where needed.
+If time traces show repeated expensive instantiation for the same types,
+consider an ordinary function that instantiates the template in one file.
+
+Include the matching interface first, then project, third-party, standard
+and platform headers. Sort independent includes by path within each group.
+Preserve ordering required by macros. Use full paths such as
+`<carven/runtime/collection/array.hpp>` for SDK headers. Keep private helpers
+in the class that uses them or in an unnamed namespace in the implementation.
+
+Keep platform behavior in the provider for the operation. Use
+`carven::standard` for standard adapters and `carven::runtime` for shared
+support. Include the public contract from the implementation. Keep a single
+declaration of each native interface.
+
+### Values and control flow
+
+- Use trailing return types for named functions. Make single-argument
+  constructors `explicit` unless conversion is part of the interface.
+  Pass policy choices such as budgets and permissions explicitly.
+- Use `constexpr` for required constant initialization, `const auto` for
+  read-only values and `auto` for values you modify or move from. Use
+  `const auto&` for a read-only borrow. Prefer `static_cast` for conversions
+  it supports. Initialize named record fields in declaration order. Spell out
+  meaningful empty states, flags and optional values.
 - Own resources with RAII. Pass small values by value, text by
-  `std::string_view` and borrowed ranges by `std::span`. Use a reference for
-  a required object and a pointer for an optional one. State when a view
-  expires. Keep its owner alive across asynchronous work.
-- Keep platform code in its provider. Use `carven::standard` for standard
-  adapters and `carven::runtime` for shared runtime support. Use explicit
-  native targets for external APIs. Translate recoverable C++ exceptions
-  inside the adapter before control returns to Carven. Mark nonthrowing
-  boundaries `noexcept` when the implementation satisfies that contract.
+  `std::string_view` and read-only ranges by `std::span<const T>`.
+  Use references for required objects and pointers for optional ones.
+  Document when growth, moves or destruction invalidate a view. Keep the
+  owner alive and its storage stable until asynchronous work completes.
+- Return early on invalid inputs. Preserve evaluation order when simplifying
+  expressions. Use `std::get_if` to probe a variant and `std::get` when the
+  active alternative is established. Pass a checked value to helpers.
+- Translate recoverable exceptions inside the C++ adapter before returning
+  to Carven. Use `noexcept` when the implementation guarantees that no
+  exception escapes. Reserve termination for broken internal invariants.
 
 ## Source and reference text
 
@@ -78,7 +125,7 @@ is enough. Place `//` immediately above the declaration at the same
 indentation. Separate implementation notes with a blank line.
 
 For built-ins, keep the explanation with the compiler's operation metadata.
-Run `carven interpret reference.cv` to refresh the API reference. Update
+Run `carven interpret scripts/docs/reference.cv` to refresh the API reference. Update
 the corresponding Chinese translation in `docs/zh/standard/symbols.json`.
 
 Run `carven format check .` and review focused rewrites with

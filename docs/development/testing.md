@@ -55,7 +55,7 @@ on it. Check completion while typing, Hover, navigation, diagnostics after a
 separate error, and recovery after undo.
 
 After [bootstrapping](README.md), run `build/release/bin/carven interpret tests/run.cv` from the repository root. For native
-changes, use `carven run --release clang_tidy.cv -- --all --release --warnings-as-errors`
+changes, use `carven run --release scripts/review/tidy.cv -- --all --release --warnings-as-errors`
 with clang-tidy installed. Check public headers from standalone consumers.
 
 ## Measure a performance change
@@ -66,6 +66,17 @@ for the same reason before you start timing. Alternate the two builds and
 report cold, warm and edited runs separately. Track memory, code size and
 compile cost as well as elapsed time. Confirm a local improvement on the
 complete workload.
+
+Measure the same binary twice to estimate noise. If the difference is
+comparable to that variation, collect more rounds and report an
+inconclusive result where appropriate. A single self-build or cold build
+can locate a cost. Repeat it independently before claiming a regression.
+
+For cross-language comparisons, specify whether the timer includes task
+scheduling, allocation and input conversion. In the async `join2` workload,
+Tokio spawns two tasks per iteration. Carven and C++ compose two operations
+directly. The timings include these scheduling choices and cannot isolate
+the cost of the languages.
 
 ## Keep a reproducible record
 

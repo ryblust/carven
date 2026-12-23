@@ -36,12 +36,12 @@ private fn main() throw FileError + ProcessError + VerificationError {
         for program in programs {
             let path = join(directory, f"{program}{suffix}");
             if status(path)? != .File => throw VerificationError {
-                message: f"missing Stage 2 tool '{path}'. Run carven interpret bootstrap.cv first"
+                message: f"missing Stage 2 tool '{path}'. Run carven interpret scripts/toolchain/bootstrap.cv first"
             };
         }
         let compiler = join(directory, f"carven{suffix}");
         if canonical(compiler)? != compiler => throw VerificationError {
-            message: f"Stage 2 compiler '{compiler}' is an alias. Run carven interpret bootstrap.cv"
+            message: f"Stage 2 compiler '{compiler}' is an alias. Run carven interpret scripts/toolchain/bootstrap.cv"
         };
         verify_command(compiler, ["interpret", "tests/toolchain/installation.cv"], root)?;
         verify_command(compiler, ["test", "--release"], root)?;

@@ -1,0 +1,157 @@
+import .work using { binary, changed, command, fixture, prefix, run, workspace }
+import std::fs using {
+    FileError,
+    filename,
+    files,
+    join,
+    parent,
+    read_text,
+    remove,
+    signature,
+    write_text
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using ProcessError;
+import std::time using { TimeRangeError, sleep }
+import std::utf using starts_with;
+
+private const passing = "carven: tests: 2 passed; 0 failed";
+
+private fn execute(project: str, target: str, expected: str) {
+    let actual = run(project, binary(join(project, "bin"), target), [])?;
+    assert(actual == expected, f"{target}: expected {expected}, got {actual}");
+    println(target, actual);
+}
+
+private fn check(project: str, target: str, expected: str) {
+    run(project, "xmake", ["build", "-j", "2", target])?;
+    execute(project, target, expected)?;
+}
+
+private fn products(project: str) -> String {
+    var result = String {};
+    var providers = 0;
+    for dir in ["build/.objs", "bin"] {
+        for path in files({
+            root: join(project, dir),
+            recursive: true,
+            ...
+        })? {
+            result.append_format(f"{path}\n{signature(path)?}\n");
+            if starts_with(filename(path), "native.cpp.") && filename(parent(path)) == "fs" =>
+                providers += 1;
+        }
+    }
+    assert(providers == 1, "expected one filesystem implementation");
+    return result;
+}
+
+private fn manifest(project: str, target: str) -> String {
+    var paths: Vector<String> = [];
+    for path in files({
+        root: join(project, f"build/.gens/{target}"),
+        recursive: true,
+        ...
+    })? {
+        if filename(path) == "manifest.json" => paths.push(path);
+    }
+    assert(paths.length() == 1, f"expected one manifest for {target}");
+    return paths[0];
+}
+
+private fn discovery(project: str) {
+    let data = JSONValue::parse(read_text(manifest(project, "suite")?)?)?;
+    assert(
+        data.get_i64("runtime_test_count")? == 2 && data.elements_at("test_owners")?.length() == 2
+    );
+}
+
+// Xmake may compare mtimes in whole seconds. Keep edits in separate intervals.
+private async fn next_edit() {
+    await sleep(1010ms)?;
+}
+
+private async fn replay(&&project: String) {
+    let craft = join(project, "crafts/math");
+    for dir in [project, craft] {
+        write_text(join(dir, "build.cv"), "invalid project declaration!\n")?;
+    }
+    run(project, "xmake", ["build", "-j", "2"])?;
+    execute(project, "app", "42")?;
+    execute(project, "host", "42")?;
+    execute(project, "paths", "result.cv")?;
+    execute(project, "suite", passing)?;
+    run(project, "xmake", ["test"])?;
+    let before = products(project)?;
+    run(project, "xmake", ["build", "-j", "2"])?;
+    assert(products(project)? == before, "unexpected native rebuild");
+    println("unchanged objects and executables");
+
+    discovery(project)?;
+    let extra = join(project, "checks/extra.cv");
+    await next_edit()?;
+    write_text(extra, "test \"added\" { assert(true); }\n")?;
+    check(project, "suite", "carven: tests: 3 passed; 0 failed")?;
+    await next_edit()?;
+    remove(extra)?;
+    check(project, "suite", passing)?;
+
+    let api = join(craft, "api.cv");
+    let edits: [(String, str, str, str); 4] = [
+        (join(project, "main.cv"), "println(answer())", "println(answer() + 1)", "43"),
+        (api, "twice(21)", "twice(22)", "44"),
+        (join(craft, "bridge.hpp"), "factor = 2", "factor = 3", "63"),
+        (join(craft, "bridge.cpp"), "n * factor", "n * factor + 4", "46"),
+    ];
+    for (path, old, next, expected) in edits {
+        println("Edit and restore", filename(path));
+        let original = read_text(path)?;
+        await next_edit()?;
+        write_text(path, changed(original, old, next))?;
+        check(project, "app", expected)?;
+        await next_edit()?;
+        write_text(path, original)?;
+        check(project, "app", "42")?;
+    }
+
+    let valid = read_text(api)?;
+    await next_edit()?;
+    write_text(api, changed(valid, "twice(21)", "missing(21)"))?;
+    command(project, "xmake", ["build", "-j", "2", "app"], "missing")?;
+    await next_edit()?;
+    write_text(api, valid)?;
+    check(project, "app", "42")?;
+
+    let generated = join(parent(manifest(project, "app")?), "modules/main.cpp");
+    await next_edit()?;
+    write_text(generated, "#error stale generated file\n")?;
+    check(project, "app", "42")?;
+    await next_edit()?;
+    remove(generated)?;
+    check(project, "app", "42")?;
+
+    let config = join(project, "xmake.lua");
+    await next_edit()?;
+    write_text(config, changed(read_text(config)?, "tests = true", "tests = {entry = false}"))?;
+    command(
+        project,
+        "xmake",
+        ["build", "-j", "2", "suite"],
+        "embedded test runners are unsupported"
+    )?;
+    println("rejected obsolete embedded runner");
+}
+
+private async fn main() throw FileError + ProcessError + TimeRangeError {
+    let sdk = prefix()?;
+    let directory = workspace("xmake")?;
+    let root = directory.path();
+    println("Testing", sdk);
+    try {
+        await replay(fixture(root, "xmake")?)?;
+    } catch {
+        JSONParseError(_) => assert(false, "invalid test manifest"),
+        JSONValueError(_) => assert(false, "invalid test metadata"),
+    }
+    directory.close()?;
+}

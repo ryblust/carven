@@ -1,4 +1,4 @@
-import .windows using { copy_tree, hashes as windows_hashes, remove_tree, system_tool }
+import .platform using { copy_tree, hashes, remove_tree, tar_program }
 import std::ascii using is_digit;
 import std::fs using {
     FileError,
@@ -137,13 +137,8 @@ private const fn verified_archive(
     let input = join(work, native_archive_name);
     copy_file_if_different(canonical(archive)?, input)?;
     let output = join(work, "xclang-digest");
-    let actual = if operating_system() == .Windows {
-        windows_hashes([native_archive_name], work, output)?
-    } else if operating_system() == .Linux {
-        capture("/usr/bin/sha256sum", [input], output)?
-    } else {
-        capture("/usr/bin/shasum", ["-a", "256", input], output)?
-    };
+    let actual = hashes([native_archive_name], work, output)?;
+    if actual.is_empty() => throw XclangError { message: f"cannot hash {archive}" };
     if !starts_with(actual, f"{digest} ") =>
         throw XclangError { message: f"xclang archive has an unexpected SHA-256: {archive}", };
     return input;
@@ -156,7 +151,7 @@ const fn stage_native_archive(
 ) -> String throw FileError + ProcessError + XclangError {
     let digest = host_sha256(work)?;
     let input = verified_archive(archive, work, digest)?;
-    let tar = if operating_system() == .Windows { system_tool("tar.exe")? } else { "/usr/bin/tar" };
+    let tar = tar_program()?;
     command(tar, ["-xf", input, "-C", stage])?;
     check_tools(stage)?;
     write_text(join(stage, xclang_marker), stamp(digest))?;
@@ -183,13 +178,8 @@ const fn copy_native_bundle(
     // Relative tool aliases and library links are part of the driver layout.
     let from = join(source, "xclang");
     let to = join(stage, "xclang");
-    if operating_system() == .Windows {
-        if !copy_tree(from, to)? =>
-            throw XclangError { message: f"cannot copy xclang from {from}" };
-    } else {
-        let flags = if operating_system() == .Linux { "-a" } else { "-cRp" };
-        command("/bin/cp", [flags, from, to])?;
-    }
+    if !copy_tree(from, to, .Toolchain)? =>
+        throw XclangError { message: f"cannot copy xclang from {from}" };
     check_tools(stage)?;
     write_text(join(stage, xclang_marker), stamp(digest))?;
     return digest;
@@ -259,19 +249,10 @@ const fn stage_development_bundle(
             if moved && !rename_new(previous, destination)? => throw XclangError {
                 message: f"restore the previous native toolchain from {previous}"
             };
-            if operating_system() == .Windows {
-                remove_tree(work)?;
-            }
-            else {
-                run("/bin/rm", ["-rf", work])?;
-            }
+            remove_tree(work)?;
             rethrow;
         },
     }
-    if operating_system() == .Windows {
-        remove_tree(work)?;
-    }
-    else {
-        command("/bin/rm", ["-rf", work])?;
-    }
+    if !remove_tree(work)? =>
+        throw XclangError { message: f"cannot remove staging directory {work}" };
 }

@@ -7,12 +7,12 @@
 [Source · 源码](../../../crafts/carven/std/fs.cv)
 
 [DirectoryScan](#directoryscan) · [FileError](#fileerror) · [FileErrorCause](#fileerrorcause) · [FileOperation](#fileoperation) · [FileReader](#filereader) ·
-[PathKind](#pathkind) · [canonical](#canonical) · [content_revision](#content_revision) · [copy_file_if_different](#copy_file_if_different) · [create_directories](#create_directories) ·
-[create_directory_new](#create_directory_new) · [entries](#entries) · [filename](#filename) · [files](#files) · [join](#join) ·
-[link_status](#link_status) · [parent](#parent) · [read_bytes](#read_bytes) · [read_link](#read_link) · [read_text](#read_text) ·
-[remove](#remove) · [rename_new](#rename_new) · [resolve](#resolve) · [signature](#signature) · [status](#status) ·
-[symlink_new](#symlink_new) · [write_bytes](#write_bytes) · [write_bytes_atomic](#write_bytes_atomic) · [write_text](#write_text) · [write_text_atomic](#write_text_atomic) ·
-[write_text_new](#write_text_new)
+[PathKind](#pathkind) · [TemporaryDirectory](#temporarydirectory) · [canonical](#canonical) · [content_revision](#content_revision) · [copy_file_if_different](#copy_file_if_different) ·
+[create_directories](#create_directories) · [create_directory_new](#create_directory_new) · [entries](#entries) · [filename](#filename) · [files](#files) ·
+[join](#join) · [link_status](#link_status) · [parent](#parent) · [read_bytes](#read_bytes) · [read_link](#read_link) ·
+[read_text](#read_text) · [remove](#remove) · [rename_new](#rename_new) · [resolve](#resolve) · [signature](#signature) ·
+[status](#status) · [symlink_new](#symlink_new) · [write_bytes](#write_bytes) · [write_bytes_atomic](#write_bytes_atomic) · [write_text](#write_text) ·
+[write_text_atomic](#write_text_atomic) · [write_text_new](#write_text_new)
 
 ## FileOperation
 
@@ -145,6 +145,25 @@ to subdirectories.
 ```text
 export const fn files(scan: DirectoryScan) -> Vector<String> throw FileError
 ```
+
+## TemporaryDirectory
+
+Copies share one directory. The last handle attempts cleanup unless any copy calls keep().
+
+```text
+export class TemporaryDirectory
+    const fn create() -> TemporaryDirectory throw FileError
+    const fn create_in(parent: str) -> TemporaryDirectory throw FileError
+    const fn path(self) -> String
+    const fn close(self) throw FileError
+    const fn keep(self)
+```
+
+- `TemporaryDirectory::create` — Exclusively creates a directory under the system temporary directory.
+- `TemporaryDirectory::create_in` — The parent must exist. An empty path selects the system temporary directory.
+- `TemporaryDirectory.path` — The absolute path stays available after close() or keep().
+- `TemporaryDirectory.close` — Removes the tree now and reports cleanup errors. Repeated calls have no effect.
+- `TemporaryDirectory.keep` — Leaves the directory and its contents on disk, including after close().
 
 ## FileReader
 

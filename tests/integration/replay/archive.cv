@@ -1,0 +1,76 @@
+import .work using { run, workspace }
+import std::collections using HashSet;
+import std::fs using { FileError, canonical, files, join, link_status, read_text }
+import std::process using { ProcessError, operating_system }
+import std::utf using { EmptySeparator, contains, ends_with, lines, split_once, starts_with }
+
+// Use the consumer's tools, independent of the installer and its checksum code.
+private fn checksum(root: str, archive: str) {
+    let sidecar = read_text(f"{archive}.sha256")?;
+    let expected = split_once(sidecar, " ")?.before;
+    let actual = if operating_system() == .MacOS {
+        run(root, "shasum", ["-a", "256", archive])?
+    } else {
+        run(root, "sha256sum", [archive])?
+    };
+    assert(
+        expected.byte_length() == 64 && split_once(actual, " ")?.before == expected,
+        "archive checksum mismatch"
+    );
+}
+
+private fn members(prefix: str) -> HashSet<String> {
+    var names = HashSet<String>::new();
+    names.insert("LICENSE");
+    names.insert(".carven-toolchain");
+    for path in files({
+        root: join(prefix, "crafts"),
+        recursive: true,
+        ...
+    })? {
+        if ends_with(path, ".cv") => names.insert(split_once(path, f"{prefix}/")?.after);
+    }
+    return names;
+}
+
+// Select every .cv, including hidden and unexpected files, without extracting xclang.
+private fn selected(action: str, archive: str, gnu: bool) -> Vector<String> {
+    var args: Vector<String> = [action, archive];
+    if gnu => args.push("--wildcards");
+    args.append(["*.cv", "./.carven-toolchain", "./LICENSE"]);
+    return args;
+}
+
+private fn main(args) throw FileError + ProcessError + EmptySeparator {
+    assert(args.length() == 2, "expected an archive and its installation directory");
+    let archive = canonical(args[0])?;
+    let installed = canonical(args[1])?;
+    let directory = workspace("archive")?;
+    let root = directory.path();
+    checksum(root, archive)?;
+    assert(read_text(join(installed, "LICENSE"))? == read_text("LICENSE")?);
+    let expected = members(installed)?;
+    var seen = HashSet<String>::new();
+    let gnu = contains(run(root, "tar", ["--version"])?, "GNU tar");
+    let listing = run(root, "tar", selected("-tvzf", archive, gnu))?;
+    for line in lines(listing) {
+        // The installer archives '.' and writes regular files under './'.
+        let name = split_once(line, " ./")?.after;
+        assert(
+            starts_with(line, "-") && expected.contains(name),
+            f"unexpected archive member: {line}"
+        );
+        assert(seen.insert(f"{name}"), f"duplicate archive member: {name}");
+    }
+    assert(seen.length() == expected.length(), "incomplete SDK archive");
+    run(root, "tar", selected("-xzf", archive, gnu))?;
+    for name in seen.values() {
+        let path = join(root, name);
+        assert(
+            link_status(path)? == .File && read_text(path)? == read_text(join(installed, name))?,
+            name
+        );
+    }
+    println("Verified archive checksum and files", seen.length());
+    directory.close()?;
+}

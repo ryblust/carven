@@ -7,8 +7,9 @@
 [Source · 源码](../../../crafts/carven/std/process.cv)
 
 [OperatingSystem](#operatingsystem) · [Process](#process) · [ProcessError](#processerror) · [ProcessExit](#processexit) · [ProcessGroup](#processgroup) ·
-[RunOptions](#runoptions) · [arguments](#arguments) · [available_parallelism](#available_parallelism) · [environment](#environment) · [executable](#executable) ·
-[find_executable](#find_executable) · [image_identity](#image_identity) · [operating_system](#operating_system) · [run](#run) · [run_with](#run_with)
+[ProcessOutput](#processoutput) · [RunOptions](#runoptions) · [arguments](#arguments) · [available_parallelism](#available_parallelism) · [environment](#environment) ·
+[executable](#executable) · [find_executable](#find_executable) · [image_identity](#image_identity) · [operating_system](#operating_system) · [run](#run) ·
+[run_with](#run_with)
 
 ## ProcessError
 
@@ -122,6 +123,17 @@ job budget.
 export const fn available_parallelism() -> usize
 ```
 
+## ProcessOutput
+
+```text
+export struct ProcessOutput
+    status: i32
+    stdout: Vector<u8>
+    stderr: Vector<u8>
+    stdout_truncated: bool
+    stderr_truncated: bool
+```
+
 ## Process
 
 ```text
@@ -133,6 +145,17 @@ export class Process
     directory: str
     ) -> Process throw ProcessError
     const fn spawn_inherited(program: str, arguments: [String]) -> Process throw ProcessError
+    const fn spawn_with(
+    program: str,
+    arguments: [String],
+    options: RunOptions
+    ) -> Process throw ProcessError
+    const async fn capture(
+    &&program: String,
+    &&arguments: Vector<String>,
+    &&directory: String,
+    limit: usize
+    ) -> ProcessOutput throw ProcessError
     const fn read(self, limit: usize) -> Operation<ReadResult<Vector<u8>>, throw ProcessError>
     const fn write_all(self, &&bytes: Vector<u8>) -> Operation<void, throw ProcessError>
     const fn close_input(self) throw ProcessError
@@ -144,6 +167,8 @@ export class Process
 large inputs to avoid blocking on full pipes.
 - `Process::spawn_in` — Uses the pipes of `spawn`. An empty directory inherits the caller's working directory.
 - `Process::spawn_inherited` — Commands such as compilers inherit stdio and need no pipe-draining task.
+- `Process::spawn_with` — Uses the same directory and stream paths as run_with. Call wait() for the exit status.
+- `Process::capture` — Closes stdin and drains both streams concurrently. Retains at most limit bytes per stream.
 - `Process.read` — Reads the child's standard output. The byte limit must be positive.
 - `Process.close_input` — Signals end of input to a child reading from its standard input pipe.
 - `Process.terminate` — Requests termination. Await `wait()` to observe the final exit status.

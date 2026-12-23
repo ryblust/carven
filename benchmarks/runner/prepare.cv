@@ -21,7 +21,9 @@ struct PreparedBuild {
     root: String,
     bin: String,
     logs: String,
+    compiler: String,
     cpp: String,
+    rust: String,
     sdk: String,
     options: ProductOptions,
     commands: JSONValue,
@@ -449,6 +451,19 @@ private fn add_json(
     }
 }
 
+private fn rust_driver(options: ProductOptions) -> String throw BenchmarkError {
+    let tokio = selected(options.cases, "async") && !options.cargo_cache.is_empty();
+    let scan = selected(options.cases, "simd") || selected(options.cases, "control");
+    if !options.rustc.is_empty() {
+        if !tokio && !scan && !searches(options.cases) =>
+            throw .Failed("--rustc requires a SIMD, control, text search or Tokio case");
+        return executable(options.rustc)?;
+    }
+    if tokio => return executable("rustc")?;
+    if scan || searches(options.cases) => return optional_tool("rustc");
+    return "";
+}
+
 private fn checkout_sdk(compiler: str) -> String throw BenchmarkError + FileError =>
     try {
         join(root(compiler)?, "crafts")
@@ -461,6 +476,17 @@ fn prepare_products(
     work: str,
     options: ProductOptions
 ) -> PreparedBuild throw FileError + BenchmarkError + JSONValueError {
+    let compiler = canonical(executable(options.carven)?)?;
+    let sdk = canonical(checkout_sdk(compiler)?)?;
+    if status(join(sdk, "carven/runtime"))? != .Directory =>
+        throw BenchmarkError::Failed(f"missing Carven runtime in {sdk}");
+    if !options.sdk.is_empty() && canonical(options.sdk)? != sdk => throw BenchmarkError::Failed(
+        f"--sdk must match the selected compiler's Crafts directory: {sdk}"
+    );
+    let cxx = if options.cxx.is_empty() { native_driver(compiler)? } else { executable(
+            options.cxx
+        )? };
+    let rust = rust_driver(options)?;
     create_directories(parent(work))?;
     if !create_directory_new(work)? =>
         throw BenchmarkError::Failed(f"product work directory already exists: {work}");
@@ -477,20 +503,14 @@ fn prepare_products(
     if status(join(project, "run.cv"))? == .File =>
         copy_file_if_different(join(project, "run.cv"), join(root, "run.cv"))?;
 
-    let compiler = canonical(executable(options.carven)?)?;
-    let cxx = if options.cxx.is_empty() { native_driver(compiler)? } else { executable(
-            options.cxx
-        )? };
-    let sdk = if options.sdk.is_empty() { canonical(checkout_sdk(compiler)?)? }
-    else { canonical(options.sdk)? };
-    if status(join(sdk, "carven/runtime"))? != .Directory =>
-        throw BenchmarkError::Failed("--sdk must point to the compiler's crafts directory");
     var build = PreparedBuild {
         work: work,
         root: root,
         bin: bin,
         logs: logs,
+        compiler: compiler,
         cpp: cxx,
+        rust: rust,
         sdk: sdk,
         options: options,
         commands: JSONValue::object(),
@@ -506,7 +526,7 @@ fn build_products(
     &build: PreparedBuild,
     digests: Digests
 ) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
-    let compiler = executable(build.options.carven)?;
+    let compiler = build.compiler;
     let cxx = build.cpp;
     let platform = executable("uname")?;
     let architecture = capture(platform, ["-m"], build.root, join(build.logs, "architecture.log"))?;
@@ -523,11 +543,13 @@ fn build_products(
     )?;
     producer.set("sdk_path", JSONValue::string(build.sdk))?;
     producer.set("sdk_sha256", JSONValue::string(digests.tree(join(build.sdk, "carven"))?))?;
+    let comparison = digests.identity(cxx, ["--version"], join(build.logs, "cxx-version.log"))?;
+    let bundled = native_driver(compiler)?;
+    let native = if bundled == cxx { comparison }
+    else { digests.identity(bundled, ["--version"], join(build.logs, "carven-cxx-version.log"))? };
+    producer.set("cxx", &&native)?;
     identity.set("carven", &&producer)?;
-    identity.set(
-        "cxx",
-        digests.identity(cxx, ["--version"], join(build.logs, "cxx-version.log"))?
-    )?;
+    identity.set("cxx", &&comparison)?;
     identity.set("inputs_sha256", JSONValue::string(digests.tree(build.root)?))?;
     identity.set(
         "events_sha256",
@@ -545,10 +567,7 @@ fn build_products(
     }
     let scan = selected(build.options.cases, "simd") || selected(build.options.cases, "control");
     let async_selected = selected(build.options.cases, "async");
-    let tokio = async_selected && !build.options.cargo_cache.is_empty();
-    let rust: String = if tokio { executable(build.options.rustc)? }
-    else if scan || searches(build.options.cases) { optional_tool(build.options.rustc) }
-    else { "" };
+    let rust = build.rust;
     if !rust.is_empty() => identity.set(
         "rustc",
         digests.identity(rust, ["-Vv"], join(build.logs, "rustc-version.log"))?

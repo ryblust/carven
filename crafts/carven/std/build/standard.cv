@@ -1,15 +1,27 @@
+import .plan using ResolvedTarget;
 import .platform using canonical;
 import std::build using BuildError;
 import std::compiler.providers using { Provider, standard_providers }
 import std::fs using join;
 
-const fn providers(sdk: str) -> Vector<Provider> throw BuildError {
+// A source library in this product can supply a target-specific implementation
+// of a standard header. Leave other headers on the SDK defaults.
+private const fn supplied(header: str, targets: [ResolvedTarget]) -> bool {
+    for target in targets {
+        if target.kind == .SourceLibrary && target.headers.contains(header) => return true;
+    }
+    return false;
+}
+
+const fn providers(sdk: str, targets: [ResolvedTarget]) -> Vector<Provider> throw BuildError {
     let root = join(sdk, "carven");
     var result: Vector<Provider> = [];
     for item in standard_providers {
+        let header = canonical(join(root, item.header))?;
+        if supplied(header, targets) => continue;
         result.push({
             source: canonical(join(root, item.source))?,
-            header: canonical(join(root, item.header))?,
+            header: header,
             system_libraries: item.system_libraries,
         });
     }

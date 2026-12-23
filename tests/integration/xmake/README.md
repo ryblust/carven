@@ -71,7 +71,7 @@ produces a complete runner with its own main. Use a separate binary for
 a native test harness. The old `tests = {entry = false}` setting is rejected.
 
 From the Carven repository root, run
-`python3 tests/integration/xmake/verify.py "$CARVEN_PREFIX"`. The script copies
+`carven interpret tests/integration/replay/xmake.cv`. The script copies
 the example to a temporary project and verifies both entry styles, the
 inline suite, the external library, SDK inputs and incremental edits.
 

@@ -19,6 +19,9 @@ fn run_products(project: str, arguments: [String], suite: str) throw FileError +
     for arg in arguments {
         if arg == "--help" || arg == "-h" {
             println(f"usage: carven interpret run.cv -- {suite} {product_usage}");
+            println("--sdk must match the selected compiler's crafts directory.");
+            println("--cxx selects the C++ comparison driver. Carven uses its bundled xclang.");
+            println("An explicit --rustc requires a runnable Rust comparison.");
             println("Cases");
             for name in product_cases(suite) {
                 println(f"  {name}");

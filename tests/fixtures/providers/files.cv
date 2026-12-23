@@ -1,6 +1,8 @@
 import std::fs using {
     FileError,
     FileReader,
+    TemporaryDirectory,
+    symlink_new,
     copy_file_if_different,
     create_directories,
     create_directory_new,
@@ -18,10 +20,58 @@ import std::fs using {
 }
 import std::process using operating_system;
 
+private fn ephemeral(parent: str) -> String throw FileError {
+    let directory = TemporaryDirectory::create_in(parent)?;
+    let path = directory.path();
+    write_text(join(path, "scratch"), "temporary")?;
+    return path;
+}
+
+private fn temporary_directories(root: str) throw FileError {
+    let base = TemporaryDirectory::create_in(root)?;
+    let location = base.path();
+    assert(status(ephemeral(location)?)? == .Missing);
+    let one = TemporaryDirectory::create_in(location)?;
+    let two = TemporaryDirectory::create_in(location)?;
+    assert(one.path() != two.path());
+    let alias = one;
+    let saved = join(one.path(), "saved");
+    write_text(saved, "retained")?;
+    alias.keep();
+    one.close()?;
+    if operating_system() != .Windows {
+        assert(symlink_new(one.path(), join(two.path(), "outside"))?);
+    }
+    two.close()?;
+    two.close()?;
+    assert(status(two.path())? == .Missing && read_text(saved)? == "retained");
+    if operating_system() != .Windows {
+        let moved = TemporaryDirectory::create_in(location)?;
+        let path = moved.path();
+        assert(rename_new(path, join(location, "moved"))?);
+        assert(create_directory_new(path)?);
+        try {
+            moved.close()?;
+            assert(false, "must reject a replaced directory");
+        } catch {
+            FileError(_) => assert(status(path)? == .Directory),
+        }
+    }
+    base.close()?;
+    assert(status(location)? == .Missing);
+}
+
 private fn main(args) throw FileError {
     assert(args.length() == 1);
     let root = args[0];
     create_directories(root)?;
+    temporary_directories(root)?;
+    try {
+        let _ = FileReader::open("")?;
+        assert(false, "an empty path cannot identify a file");
+    } catch {
+        FileError(error) => assert(error.operation == .Open && error.path.is_empty()),
+    }
     let claimed = join(root, "claimed");
     remove(claimed)?;
     assert(create_directory_new(claimed)?);

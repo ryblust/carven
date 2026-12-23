@@ -1,4 +1,4 @@
-"""Prepare the interpreter used to run bootstrap.cv on a clean CI runner."""
+"""Prepare the interpreter used to run scripts/toolchain/bootstrap.cv on a clean CI runner."""
 
 import hashlib
 import json

@@ -110,12 +110,12 @@ const fn parse_products(args: [String], suite: str) -> ProductOptions throw Benc
     if allowed.is_empty() => throw .Failed(f"unknown product suite '{suite}'");
     var options = ProductOptions {
         carven: "carven",
-        rustc: "rustc",
         cargo: "cargo",
         rounds: 16,
         minimum_ms: 30,
         ...
     };
+    var tool_selected = false;
     var index = 0usize;
     while index < args.length() {
         let argument = args[index].as_str();
@@ -146,6 +146,9 @@ const fn parse_products(args: [String], suite: str) -> ProductOptions throw Benc
             index += 1;
             args[index - 1].as_str()
         };
+        if value.is_empty() => throw .Failed(f"{name} requires a value");
+        if name != "--work" && name != "--output" && name != "--rounds" && name != "--minimum-ms" =>
+            tool_selected = true;
         match name {
             "--carven" => { options.carven = value; },
             "--sdk" => { options.sdk = value; },
@@ -179,6 +182,8 @@ const fn parse_products(args: [String], suite: str) -> ProductOptions throw Benc
             options.cases.push(name);
         }
     }
+    if options.mode == .Measure && tool_selected =>
+        throw .Failed("--measure-only uses the tools recorded during preparation");
     let search = options.mode != .Measure && searches(options.cases);
     if !search && (!options.go.is_empty() || !options.stringzilla.is_empty()) =>
         throw .Failed("--go and --stringzilla require preparing a text search case");

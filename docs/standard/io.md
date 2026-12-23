@@ -42,6 +42,20 @@ framer.finish(.Reject)?;
 - Choose `write_text` or `write_bytes` for replacement, an `_atomic` variant for atomic replacement, or `write_text_new` to avoid overwriting an existing entry. Check the Boolean result of create-only operations.
 - `entries` lists sorted immediate children. `files` takes a `DirectoryScan` for recursion and exclusions. `link_status` examines the entry itself and returns `.Other` for a symbolic link. `status` follows the link. Use `parent`, `filename` and `join` for path components.
 
+### Temporary directories
+
+Use `TemporaryDirectory::create()?` for an isolated workspace. To put it on the same filesystem as a destination file, use `create_in(parent)?` with an existing parent directory.
+
+```carven
+import std::fs using { TemporaryDirectory, join, write_text }
+
+let work = TemporaryDirectory::create()?;
+write_text(join(work.path(), "result.txt"), "42")?;
+work.close()?;
+```
+
+Copies share one directory. The last handle attempts to remove the tree when it goes out of scope. Call `close()?` as above to handle cleanup errors, or call `keep()` to keep the files. Either choice applies to all copies. Leave the directory in place while using it.
+
 ## Processes
 
 Pass a program and a list of arguments to `run`. Check the returned exit code separately from `ProcessError`. `run_with` also selects a working directory and output files. Empty paths inherit the corresponding streams. Redirections use the caller's directory.
@@ -49,3 +63,20 @@ Pass a program and a list of arguments to `run`. Check the returned exit code se
 `Process::spawn` opens pipes. Drain output while sending large inputs, call `close_input()?` when done writing, and await `wait()` to obtain the status. `terminate` requests termination. `spawn_inherited` shares the parent's streams. For independent commands, `ProcessGroup.wait` reports a completed child's index and status. [std::process.jobs](api/process.jobs.md) parses job limits.
 
 For script arguments passed after `--`, use `main(args)`. `arguments()` exposes the process argument list, which can include the interpreter command and script path.
+
+### Capturing child output
+
+Use `Process::capture` when you only need the result. This program looks up Carven on `PATH` and prints the exit status, the byte count on stdout and the truncation flag.
+
+```carven
+import std::process using { Process, ProcessError, find_executable }
+
+private async fn main() throw ProcessError {
+    let result = await Process::capture(find_executable("carven")?, ["--version"], "", 4096)?;
+    println(result.status, result.stdout.length(), result.stdout_truncated);
+}
+```
+
+The third argument selects the working directory. An empty string inherits the current directory. The child receives EOF on stdin. Each output stream retains its first 4096 bytes and drains the rest. Check `stdout_truncated` and `stderr_truncated` before decoding. A byte limit can split a UTF-8 character. A nonzero exit status still returns a result.
+
+To write complete output to files, use `Process::spawn_with(program, args, options)?` with the same paths as `run_with`. Continue other work, then call `await child.wait()?`. Timing out a wait leaves you in control of the child. Call `terminate()?` if needed and wait again.

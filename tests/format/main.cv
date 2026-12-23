@@ -62,8 +62,8 @@ private async fn main(args) throw FileError + ProcessError + VerificationError {
     create_directories(root)?;
     let original = "fn value()->i32=>42;\n";
     let selected: Vector<String> = [
-        "bootstrap.cv",
-        "install.cv",
+        "scripts/toolchain/bootstrap.cv",
+        "scripts/toolchain/install.cv",
         "crafts/carven/std/build.cv",
         "crafts/carven/std/build/core.cv",
         "src/main.cv",

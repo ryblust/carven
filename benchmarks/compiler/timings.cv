@@ -38,8 +38,12 @@ private const fn workloads(suite: str) -> Vector<Workload> {
             prefix: "carven: query finished in "
         },
     ];
-    return const for script in ["build.cv", "install.cv", "bootstrap.cv"] => {
-        name: script,
+    return const for script in [
+        "build.cv",
+        "scripts/toolchain/install.cv",
+        "scripts/toolchain/bootstrap.cv"
+    ] => {
+        name: filename(script),
         input: script,
         command: "check",
         prefix: "carven: check passed in "
@@ -62,7 +66,9 @@ private fn usage() {
     println(
         "  semantic  Interpret log_analyzer and query the root project using the same Crafts path."
     );
-    println("  scripts   Check build.cv, install.cv, and bootstrap.cv.");
+    println(
+        "  scripts   Check build.cv, scripts/toolchain/install.cv, and scripts/toolchain/bootstrap.cv."
+    );
     println("Defaults: carven from PATH, no baseline, 4 rounds. Pairs alternate order each round.");
 }
 
@@ -149,6 +155,8 @@ private const fn read_timings(
         if !found => continue;
         let words = fields(line);
         let length = words.length();
+        // The CLI separates the timing table from its explanatory note with a blank line.
+        if length == 0 && count != 0 => break;
         if length == 0 || words[0] == "Stage" || starts_with(words[0], "---") => continue;
         if length == 3 && ends_with(words[2], "%)") && !pending.is_empty() {
             stages.push(phase(pending, depth, words[0], words[1])?)?;

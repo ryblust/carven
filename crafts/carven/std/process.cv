@@ -1,4 +1,4 @@
-import std::async using Operation;
+import std::async using { Operation, when_all }
 import std::io using ReadResult;
 import <carven/std/process/native.hpp> using carven::standard::process;
 
@@ -119,11 +119,45 @@ private import(cpp) const fn start(
     directory: str
 ) -> (i32, process::Handle) = ::carven::standard::process::spawn;
 
-private import(cpp) const fn start_inherited(
+export struct ProcessOutput {
+    status: i32,
+    stdout: Vector<u8>,
+    stderr: Vector<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+private import(cpp) const fn start_captured(
     program: str,
     arguments: [String],
-    output: str
-) -> (i32, process::Handle) = ::carven::standard::process::spawn_inherited;
+    directory: str
+) -> (i32, process::Handle, process::Handle) = ::carven::standard::process::spawn_captured;
+
+private const async fn collect(
+    stream: process::Handle,
+    limit: usize
+) -> (Vector<u8>, bool) throw ProcessError {
+    var result: Vector<u8> = [];
+    var truncated = false;
+    while {
+        match await read_process(stream, 65536)? {
+            .End => return (&&result, truncated),
+            .Data(bytes) => {
+                let count = (limit - result.length()).min(bytes.length());
+                result.append(bytes.slice(0, count));
+                if count < bytes.length() => truncated = true;
+            },
+        }
+    }
+}
+
+private import(cpp) const fn start_redirected(
+    program: str,
+    arguments: [String],
+    directory: str,
+    output: str,
+    error: str
+) -> (i32, process::Handle) = ::carven::standard::process::spawn_redirected;
 
 export class Process {
     native: process::Handle,
@@ -145,10 +179,45 @@ export class Process {
     }
 
     // Commands such as compilers inherit stdio and need no pipe-draining task.
-    const fn spawn_inherited(program: str, arguments: [String]) -> Process throw ProcessError {
-        let (code, handle) = start_inherited(program, arguments, "");
+    const fn spawn_inherited(program: str, arguments: [String]) -> Process throw ProcessError =>
+        Process::spawn_with(program, arguments, {})?;
+
+    // Uses the same directory and stream paths as run_with. Call wait() for the exit status.
+    const fn spawn_with(
+        program: str,
+        arguments: [String],
+        options: RunOptions
+    ) -> Process throw ProcessError {
+        let (code, handle) = start_redirected(
+            program,
+            arguments,
+            options.directory,
+            options.stdout,
+            options.stderr
+        );
         checked(code)?;
         return { native: &&handle };
+    }
+
+    // Closes stdin and drains both streams concurrently. Retains at most limit bytes per stream.
+    const async fn capture(
+        &&program: String,
+        &&arguments: Vector<String>,
+        &&directory: String,
+        limit: usize
+    ) -> ProcessOutput throw ProcessError {
+        let (code, child, errors) = start_captured(program, arguments, directory);
+        checked(code)?;
+        checked(process::close_input(child) as i32)?;
+        let (out, err) = await when_all(collect(child, limit), collect(errors, limit))?;
+        let status = await wait_process(child)?;
+        return {
+            status: status,
+            stdout_truncated: out.1,
+            stderr_truncated: err.1,
+            stdout: (&&out).0,
+            stderr: (&&err).0,
+        };
     }
 
     // Reads the child's standard output. The byte limit must be positive.

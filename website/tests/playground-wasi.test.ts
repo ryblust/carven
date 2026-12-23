@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { playgroundExamples, playgroundProjects } from '../src/playground/examples';
 import heroSource from '../src/content/hero.cv?raw';
 import type { WorkspacePreset } from '../src/playground/workspace-examples';
+import { programArguments } from '../src/playground/workspace';
 import {
   executeWasi,
   parseCrafts,
@@ -11,11 +12,13 @@ import {
 } from '../src/playground/wasi';
 
 const root = new URL('../public/playground-assets/', import.meta.url);
-const outputProjects = ['toml-summary', 'async-pipeline', 'audio-mixer'] as const;
 const presetOutput = {
   'toml-summary': 'api: 2\nweb: 1\naccepted: 3\n',
   'async-pipeline': 'Orders: 3\nTotal (cents): 5400\n',
-  'audio-mixer': 'samples=9 clipped=1 peak=1.00\nfirst=0.625 second=0.375 last=1.000\n',
+  'audio-mixer': expect.stringContaining('Mixed 9 samples; clipped: 1'),
+  'log-analyzer': expect.stringContaining('"accepted":4,"rejected":1'),
+  'config-inspector': '{"width":1920,"height":720,"fullscreen":true,"title":"Carven"}\n',
+  registry: 'hp 81\npoint 255 1\n',
 };
 
 describe('Playground compiler assets', () => {
@@ -89,18 +92,24 @@ test "unreached" { println("unexpected"); }
     expect(result.stdout).toBe('');
   });
 
-  for (const id of outputProjects) {
+  for (const [id, output] of Object.entries(presetOutput)) {
     const example = playgroundProjects.find((item) => item.id === id)!;
     it(`runs the ${id} project with its packaged sources and inputs`, async () => {
       const preset: WorkspacePreset = example;
-      const result = await executeWasi(assets, example.source, 'run', undefined, {
+      const input = {
         entry: preset.entry,
         files: preset.files,
         stdin: preset.stdin,
-      });
+        arguments: programArguments(preset.argumentText ?? ''),
+      };
+      const result = await executeWasi(assets, example.source, 'run', undefined, input);
       expect(result.exitCode, result.stderr).toBe(0);
-      expect(result.stdout).toBe(presetOutput[id]);
+      expect(result.stdout).toEqual(output);
       expect(result.artifacts).toEqual([]);
+      if (preset.argumentText !== undefined) {
+        const tests = await executeWasi(assets, example.source, 'test', undefined, input);
+        expect(tests.exitCode, tests.stderr).toBe(0);
+      }
     });
   }
 

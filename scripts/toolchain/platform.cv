@@ -1,15 +1,32 @@
-// Native tools used by the x64 bootstrap and installer. Paths are passed
-// as process arguments or file data, never interpolated into shell source.
+// Keep command arguments and file names out of shell source.
 import std::fs using { FileError, entries, join, link_status, read_text, remove, write_text_new }
-import std::process using { ProcessError, environment, run, run_with }
+import std::process using { ProcessError, environment, operating_system, run, run_with }
 
-const fn system_tool(name: str) -> String throw ProcessError {
+private const fn system_tool(name: str) -> String throw ProcessError {
     let root = environment("SystemRoot")?;
     if root.is_empty() => throw .System(203); // ERROR_ENVVAR_NOT_FOUND
     return join(root, f"System32/{name}");
 }
 
-const fn copy_tree(source: str, destination: str) -> bool throw ProcessError {
+const fn tar_program() -> String throw ProcessError =>
+    if operating_system() == .Windows { system_tool("tar.exe")? } else { "/usr/bin/tar" };
+
+enum TreeKind {
+    Sources,
+    Toolchain,
+}
+
+const fn copy_tree(source: str, destination: str, kind: TreeKind) -> bool throw ProcessError {
+    if operating_system() == .Windows => return copy_windows(source, destination)?;
+    // Materialize source links. Preserve the compiler driver's relative aliases.
+    let flags: String = match kind {
+        .Sources => "-RL",
+        .Toolchain => if operating_system() == .Linux { "-a" } else { "-cRp" },
+    };
+    return run("/bin/cp", [flags, source, destination])? == 0;
+}
+
+private const fn copy_windows(source: str, destination: str) -> bool throw ProcessError {
     // The destination is always fresh. 0 and 1 mean unchanged and copied.
     let code = run(
         system_tool("robocopy.exe")?,
@@ -31,10 +48,16 @@ const fn copy_tree(source: str, destination: str) -> bool throw ProcessError {
     return code == 0 || code == 1;
 }
 
-const fn remove_tree(root: str) throw FileError {
+const fn remove_tree(root: str) -> bool throw FileError + ProcessError {
+    if operating_system() != .Windows => return run("/bin/rm", ["-rf", root])? == 0;
+    remove_windows(root)?;
+    return true;
+}
+
+private const fn remove_windows(root: str) throw FileError {
     if link_status(root)? == .Directory {
         for item in entries(root)? {
-            remove_tree(item)?;
+            remove_windows(item)?;
         }
     }
     remove(root)?;
@@ -64,7 +87,31 @@ private const hash_script = r"""
     }
     """;
 
+// Use names relative to the package so a move preserves its manifest.
 const fn hashes(
+    paths: [String],
+    directory: str,
+    output: str
+) -> String throw FileError + ProcessError {
+    if operating_system() == .Windows => return windows_hashes(paths, directory, output)?;
+    let linux = operating_system() == .Linux;
+    let program = if linux { "/usr/bin/sha256sum" } else { "/usr/bin/shasum" };
+    var arguments: Vector<String> = if linux { ["--"] } else { ["-a", "256", "--"] };
+    arguments.append(paths);
+    let code = run_with(
+        program,
+        arguments,
+        {
+            directory: directory,
+            stdout: output,
+            ...
+        }
+    )?;
+    if code != 0 => return "";
+    return read_text(output)?;
+}
+
+private const fn windows_hashes(
     paths: [String],
     directory: str,
     output: str

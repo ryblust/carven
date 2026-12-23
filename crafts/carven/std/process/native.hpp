@@ -44,12 +44,20 @@ struct RunResult final {
     std::int32_t code;
 };
 
-// An empty output path inherits stdout.
-auto spawn_inherited(
+auto spawn_redirected(
     std::string_view program,
     runtime::Slice<runtime::String> arguments,
-    std::string_view output = {}
+    std::string_view directory,
+    std::string_view output,
+    std::string_view error
 ) noexcept -> SpawnResult;
+
+using CaptureResult = runtime::Tuple<std::int32_t, Handle, Handle>;
+auto spawn_captured(
+    std::string_view program,
+    runtime::Slice<runtime::String> arguments,
+    std::string_view directory
+) noexcept -> CaptureResult;
 
 auto wait_any(std::span<const Handle> processes) noexcept -> Exit;
 

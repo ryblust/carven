@@ -30,14 +30,19 @@ import PlaygroundWorkspace from '../components/PlaygroundWorkspace';
 import PlaygroundDiagnostics from '../components/PlaygroundDiagnostics';
 import type { PlaygroundEditorHandle } from '../components/PlaygroundEditor';
 import { localizedPath, translate, type Locale } from '../lib/i18n';
-import { playgroundExamples as examples, playgroundProjects } from '../playground/examples';
+import {
+  playgroundExamples as examples,
+  playgroundProjects,
+  projectGroups,
+} from '../playground/examples';
 import { ExecutionSession, PlaygroundError, type Progress } from '../playground/client';
-import { href } from '../lib/site';
+import { href, sourceLink } from '../lib/site';
 import type { Action, ExecutionInput, ExecutionResult } from '../playground/protocol';
 import {
   conflictingSourcePath,
   nextFileName,
   presetWorkspace,
+  programArguments,
   restoreProjectDraft,
   validFilePath,
 } from '../playground/workspace';
@@ -125,6 +130,7 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
   const [files, setFiles] = useState<Record<string, string>>(presetWorkspace(initialExample).files);
   const [filename, setFilename] = useState((initialExample as WorkspacePreset).entry ?? 'main.cv');
   const [stdin, setStdin] = useState('');
+  const [argumentText, setArgumentText] = useState('');
   const [newFile, setNewFile] = useState<string | undefined>();
   const [compact, setCompact] = useState(false);
   const [sourceActive, setSourceActive] = useState(true);
@@ -178,7 +184,8 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
     preset.producesFiles || (resultAction !== 'call' && (result?.artifacts.length ?? 0) > 0);
   const original =
     JSON.stringify(files) === JSON.stringify(presetWorkspace(preset).files) &&
-    stdin === (preset.stdin ?? '');
+    stdin === (preset.stdin ?? '') &&
+    argumentText === (preset.argumentText ?? '');
   const activeExample = useRef<string | undefined>(undefined);
   const activeSources = useRef<Record<string, string> | undefined>(undefined);
   const lastReload = useRef<{ sourceKey: string; hosting: ExecutionResult['hosting'] } | undefined>(
@@ -280,14 +287,26 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
     if (activeExample.current !== next.id) activateExample(next.id);
   }, [hash]);
 
-  function persistWorkspace(nextFiles: Record<string, string>, nextStdin: string) {
+  function persistWorkspace(
+    nextFiles: Record<string, string>,
+    nextStdin: string,
+    nextArgs = argumentText,
+  ) {
     try {
       const preset: WorkspacePreset = example;
       const base = presetWorkspace(preset);
       const key = `carven.playground.v3.${exampleId}`;
-      if (JSON.stringify(nextFiles) === JSON.stringify(base.files) && nextStdin === base.stdin)
+      if (
+        JSON.stringify(nextFiles) === JSON.stringify(base.files) &&
+        nextStdin === base.stdin &&
+        nextArgs === base.argumentText
+      )
         localStorage.removeItem(key);
-      else localStorage.setItem(key, JSON.stringify({ base, files: nextFiles, stdin: nextStdin }));
+      else
+        localStorage.setItem(
+          key,
+          JSON.stringify({ base, files: nextFiles, stdin: nextStdin, argumentText: nextArgs }),
+        );
       setSaved(true);
     } catch {
       setSaved(false);
@@ -366,12 +385,13 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
     setFilename(preset.selectedFile ?? entryPath);
     setSource(next[preset.selectedFile ?? entryPath]!);
     setStdin(preset.stdin ?? '');
+    setArgumentText(preset.argumentText ?? '');
     setQuote(undefined);
     setScene(undefined);
     setSceneError('');
     setLevel(60);
     setSelectedNode(0);
-    persistWorkspace(next, preset.stdin ?? '');
+    persistWorkspace(next, preset.stdin ?? '', preset.argumentText ?? '');
   }
 
   function activateExample(id: string) {
@@ -407,7 +427,7 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
     const base = presetWorkspace(preset);
     setTreeOverride(undefined);
     setSourceActive(next.defaultView !== 'preview');
-    let restored: { files: Record<string, string>; stdin: string } = base;
+    let restored = base;
     try {
       const stored = JSON.parse(localStorage.getItem(`carven.playground.v3.${id}`) ?? 'null');
       const draft = restoreProjectDraft(stored, preset);
@@ -424,6 +444,7 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
         : entry;
     setFiles(restored.files);
     setStdin(restored.stdin);
+    setArgumentText(restored.argumentText);
     setFilename(selected);
     setSource(restored.files[selected]!);
     setProjectReady(true);
@@ -500,6 +521,7 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
         entry,
         files: executionFiles,
         stdin: preview?.stdin ?? stdin,
+        arguments: action === 'run' ? programArguments(argumentText) : undefined,
         ...(action === 'call'
           ? {
               call: preview!.call,
@@ -709,9 +731,19 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
               `Run and Check start at ${entryPath} and follow its imports. Test runs the tests in every .cv file in the project. This browser saves your drafts.`,
             )}
           </p>
-          <a href={href(locale === 'zh' ? '/zh/learn/build/' : '/learn/build/')}>
-            {t('在本机用 build.cv 构建原生项目', 'Build a native project locally with build.cv')}
-          </a>
+          <p>
+            {t(
+              'Stream Collector 和 Live Gameplay 需要 C++ 宿主。',
+              'Stream Collector and Live Gameplay require a C++ host. ',
+            )}
+            <a href={sourceLink('examples/README.md')}>
+              {t('查看六个示例的本机运行步骤', 'Run all six examples locally')}
+            </a>
+            {' · '}
+            <a href={href(locale === 'zh' ? '/zh/learn/build/' : '/learn/build/')}>
+              {t('用 build.cv 构建项目', 'Build a project with build.cv')}
+            </a>
+          </p>
         </details>
       </header>
       <p className="playground-description">{example.description[locale]}</p>
@@ -750,10 +782,14 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
                     {!playgroundProjects.some((item) => item.id === exampleId) && (
                       <option value={exampleId}>{example.title[locale]}</option>
                     )}
-                    {playgroundProjects.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.title[locale]}
-                      </option>
+                    {projectGroups.map(({ label, projects }) => (
+                      <optgroup key={label.en} label={label[locale]}>
+                        {projects.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.title[locale]}
+                          </option>
+                        ))}
+                      </optgroup>
                     ))}
                   </PlaygroundSelect>
                 </div>
@@ -884,9 +920,34 @@ function PlaygroundSession({ locale }: { locale: Locale }) {
                     )}
                   </div>
                 </div>
+                {preset.argumentText !== undefined && (
+                  <details
+                    className="playground-input"
+                    key={`${exampleId}-args`}
+                    name="playground-input"
+                    open
+                  >
+                    <summary>
+                      {t('程序参数 · 每行一个', 'Program arguments · one per line')}
+                      <span>main(args)</span>
+                    </summary>
+                    <textarea
+                      aria-label={t('程序参数', 'Program arguments')}
+                      placeholder={t('留空使用默认值', 'Leave blank to use the defaults')}
+                      value={argumentText}
+                      onChange={(event) => {
+                        invalidate();
+                        setArgumentText(event.target.value);
+                        persistWorkspace(files, stdin, event.target.value);
+                      }}
+                      spellCheck={false}
+                    />
+                  </details>
+                )}
                 <details
                   className="playground-input"
                   key={exampleId}
+                  name="playground-input"
                   open={exampleId === 'workspace-report' ? true : undefined}
                 >
                   <summary>

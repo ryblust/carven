@@ -1,3 +1,4 @@
+import { tour } from '../generated/examples.ts';
 import { languageExamples } from './language-examples.ts';
 import { extraExamples } from './extra-examples.ts';
 import { workspaceExamples } from './workspace-examples.ts';
@@ -144,15 +145,48 @@ async fn main() throw FileError + UTF8Error + NumberParseError {
     source: languageExamples.asyncScope,
   },
   {
+    ...tour.audio_mixer,
     id: 'audio-mixer',
-    entry: 'src/main.cv',
-    title: { en: 'SIMD audio mixing', zh: 'SIMD 音频混音' },
+    title: { en: 'Audio mixer', zh: '音频混音' },
     description: {
-      en: 'Mix eight samples at a time and count clipped samples. A compile-time test checks the last group of fewer than eight.',
-      zh: '每次混合八个采样值，统计有多少个超出范围。编译期测试会检查最后不足八个的那一组。',
+      en: 'Run the compile-time preset, then enter 0.25 as the gain and run again. Compare the last sample and the number of clipped samples.',
+      zh: '先运行编译期算好的预设，再在程序参数里输入增益 0.25，重新运行。比较最后一个采样值和发生削波的采样数。',
     },
     defaultView: 'output',
-    source: languageExamples.audioMixer,
+    argumentText: '',
+  },
+  {
+    ...tour.log_analyzer,
+    id: 'log-analyzer',
+    title: { en: 'Log analyzer', zh: '日志分析' },
+    description: {
+      en: 'Run the analyzer on two log files. Fix the invalid number in application.log and check how the counts change.',
+      zh: '运行程序，查看两份日志的统计结果。把 application.log 里的 nope 改成数字，再看看统计结果有什么变化。',
+    },
+    defaultView: 'output',
+    argumentText: '--files\nlog_analyzer/samples/application.log\nlog_analyzer/samples/gateway.log',
+  },
+  {
+    ...tour.config_inspector,
+    id: 'config-inspector',
+    title: { en: 'Config inspector', zh: '配置检查' },
+    description: {
+      en: 'Change the window settings and run the program. Replace the arguments with --help to see the options generated from the Graphics fields.',
+      zh: '修改窗口参数，运行程序查看配置。把全部参数换成 --help，看看程序如何根据 Graphics 的字段生成选项。',
+    },
+    defaultView: 'output',
+    argumentText: 'width=1920\nfullscreen=true',
+  },
+  {
+    ...tour.registry,
+    id: 'registry',
+    title: { en: 'Component registry', zh: '组件注册表' },
+    description: {
+      en: 'Decode a JSON scene and a binary message. Change hp to 101 or replace the hex input with 10 and compare the results.',
+      zh: '解码 JSON 场景和二进制消息。把 hp 改成 101，或把第二行的十六进制数换成 10，再对比结果。',
+    },
+    defaultView: 'output',
+    argumentText: '{"v":2,"type":"hp","hp":81}\na3ff01',
   },
   {
     id: 'hello',
@@ -227,16 +261,22 @@ async fn main() throw FileError + UTF8Error + NumberParseError {
   },
 ] as const;
 
-const projectIds = [
-  'component-studio',
-  'orbit',
-  'workspace-report',
-  'toml-summary',
-  'async-pipeline',
-  'audio-mixer',
-  'native-json',
-] as const;
+export const projectGroups = [
+  {
+    label: { en: 'Live previews', zh: '实时预览' },
+    ids: ['component-studio', 'orbit', 'pricing-preview'],
+  },
+  {
+    label: { en: 'Repository examples', zh: '仓库示例' },
+    ids: ['audio-mixer', 'log-analyzer', 'config-inspector', 'registry'],
+  },
+  {
+    label: { en: 'More examples', zh: '其他示例' },
+    ids: ['hello', 'workspace-report', 'toml-summary', 'async-pipeline', 'native-json'],
+  },
+].map(({ label, ids }) => ({
+  label,
+  projects: ids.map((id) => playgroundExamples.find((example) => example.id === id)!),
+}));
 
-export const playgroundProjects = projectIds.map((id) =>
-  playgroundExamples.find((example) => example.id === id)!,
-);
+export const playgroundProjects = projectGroups.flatMap((group) => group.projects);

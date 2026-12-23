@@ -12,7 +12,7 @@ import std::fs using {
     write_text
 }
 import std::json using JSONValueError;
-import std::process using { image_identity, operating_system }
+import std::process using operating_system;
 import std::utf using { contains, lines }
 
 struct ExtensionFailure {
@@ -189,7 +189,7 @@ private fn generate(
     work: str,
     action: String,
     target: String
-) -> String throw FileError + ExtensionFailure + ProcessFailure {
+) -> (i32, String, String) throw FileError + ProcessFailure {
     let arguments: Vector<String> = [action, "--debug", target];
     let stdout = join(work, f"{target}.out");
     let stderr = join(work, f"{target}.err");
@@ -202,8 +202,7 @@ private fn generate(
             stderr: stderr,
         }
     )?;
-    expect(status == 0, f"could not generate {target}: {read_text(stderr)?}")?;
-    return read_text(stdout)?;
+    return (status, read_text(stdout)?, read_text(stderr)?);
 }
 
 private fn verify_production_effect(
@@ -236,17 +235,14 @@ private fn verify_production_effect(
         join(work, "build.cv"),
         r"""
         import std::build using project;
-        import std::process using image_identity;
-
-        // Without an image identity the import owns the implementation.
-        // Linking the archive as well would give the same source two owners.
         project({
             targets: [
                 { name: "ordinary", kind: .StaticLibrary, sources: ["owner.cv"], ... },
+                { name: "standalone", sources: ["consumer.cv"], ... },
                 {
                     name: "consumer",
                     sources: ["consumer.cv"],
-                    dependencies: if image_identity().is_empty() { [] } else { ["ordinary"] },
+                    dependencies: ["ordinary"],
                     ...
                 }
             ],
@@ -254,17 +250,15 @@ private fn verify_production_effect(
         })?;
         """
     )?;
-    expect(
-        generate(compiler, work, "build", "ordinary")? == "",
-        "ordinary compilation ran an observable test effect"
-    )?;
+    let (code, output, diagnostics) = generate(compiler, work, "build", "ordinary")?;
+    expect(code == 0, f"could not generate ordinary: {diagnostics}")?;
+    expect(output.is_empty(), "ordinary compilation ran an observable test effect")?;
     let generated = join(work, "build/debug/generated");
     let base = join(generated, "ordinary/manifest.json");
     let ordinary = read_product(base)?;
-    let reusable = !image_identity().is_empty();
+    // The compiler under test and this driver need not have the same image identity.
     let (digest, abi) = try {
-        expect(ordinary.get_bool("cacheable")? == reusable, "unexpected ordinary cache policy")?;
-        if reusable {
+        if ordinary.get_bool("cacheable")? {
             let owned = ordinary.elements_at("owned_implementations")?;
             expect(
                 owned.length() == 1 && owned[0].get_str("source")? == owner,
@@ -275,7 +269,10 @@ private fn verify_production_effect(
                 contains(read_text(backing)?, "cv_constant_root"),
                 "the owner fixture lost its scalar backing"
             )?;
-            (ordinary.get_string("reuse_digest")?, owned[0].get_string("abi")?)
+            let digest = ordinary.get_string("reuse_digest")?;
+            let abi = owned[0].get_string("abi")?;
+            expect(!digest.is_empty() && !abi.is_empty(), "incomplete archive identity")?;
+            (&&digest, &&abi)
         } else {
             expect(
                 !ordinary.has("reuse_digest")? && !ordinary.has("owned_implementations")?,
@@ -286,13 +283,25 @@ private fn verify_production_effect(
     } catch {
         JSONValueError(error) => throw product_shape(base, error),
     };
+    let reusable = !digest.is_empty();
+    if !reusable {
+        let (code, _, diagnostics) = generate(compiler, work, "test", "consumer")?;
+        expect(
+            code != 0
+            && contains(diagnostics, owner)
+            && contains(diagnostics, "dependency archive"),
+            f"expected conflicting owners for {owner}: {diagnostics}"
+        )?;
+    }
+    let target: String = if reusable { "consumer" } else { "standalone" };
     for _ in 0..2 {
-        let output = generate(compiler, work, "test", "consumer")?;
+        let (code, output, diagnostics) = generate(compiler, work, "test", target)?;
+        expect(code == 0, f"could not generate {target}: {diagnostics}")?;
         expect(
             output == "compile-time test effect\n",
             "the test effect must run once per generation"
         )?;
-        let manifest = join(generated, "consumer.test/manifest.json");
+        let manifest = join(generated, f"{target}.test/manifest.json");
         let product = read_product(manifest)?;
         try {
             expect(

@@ -1,21 +1,28 @@
 # Build the browser compiler
 
-Use a Release compiler built from this checkout, CMake 3.21 or later,
-Ninja, Node.js 26 and the WASI SDK 34.0 preview 1 toolchain. Set
-`WASI_SDK_PATH` to the unpacked SDK. Run from the repository root.
+Use a Release compiler from this checkout, Node.js 26 and WASI SDK 34.0
+with preview 1. Set `WASI_SDK_PATH` to the unpacked SDK root. From the
+repository root, run
 
 ```sh
-build/release/bin/carven interpret website.cv
+build/release/bin/carven interpret scripts/docs/website.cv
 ```
 
-The [website script](../../website.cv) runs CMake with the compiler that
-interprets it. It builds the reactor in `build/browser` and writes the five
-packaged files directly to `website/public/playground-assets`.
-Then run [the full website checks](../README.md#validate-the-playground).
+The [website script](../../scripts/docs/website.cv) submits a Release
+plan to `std::build`. Carven translates the Playground and Hosting entries
+together. The WASI SDK's `clang++` compiles the C++23 units with `-O3`,
+full LTO, exceptions off and RTTI off. The linker builds a reactor with a
+2 MiB stack and exports `carven_execute` and `carven_close` so sessions can
+survive between calls.
 
-The project translates both entry modules in one call. CMake uses the
-generated files selected in `native_sources`. The browser host supplies its
-own I/O and registered operations, so this target selects its native sources
-explicitly. CMake handles the precompiled header, object dependencies and
-reactor link. Node packages the binary with the Craft sources from the same
-manifest and checks the SDK revisions against the bundled notices.
+The browser source library owns the I/O and process headers for this
+product. It supplies the in-memory output sink and registers the operations
+available to scripts. It exposes no host process launcher. Keep this choice
+local to the browser target when adding a host operation. Other targets
+use the SDK defaults.
+
+The reactor is written to `build/browser/release/bin/carven.wasm`.
+[package.mjs](package.mjs) checks the WASI revisions against the notices
+and packages the reactor and matching Craft sources in
+`website/public/playground-assets`. Run the [website checks](../README.md#validate-the-playground)
+before publishing.

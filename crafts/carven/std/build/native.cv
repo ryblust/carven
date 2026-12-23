@@ -269,7 +269,7 @@ const fn prepare(
         _ => String {},
     };
     let sdk = resolve(includes[0])?;
-    let provider_sources = providers(sdk)?;
+    let provider_sources = providers(sdk, plan.targets)?;
     let explicit_includes = stock_apple(cxx)
         && match declared_pch {
             .Found(hint) => hint.explicit_includes,

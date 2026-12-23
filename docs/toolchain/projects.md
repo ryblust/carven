@@ -76,6 +76,12 @@ a tree of independent roots. Keep test fixtures outside that selection.
   A named test target can pass arguments and built product paths to a driver.
   Use `carven test -g NAME` for a test group.
 
+A `SourceLibrary` can supply a platform-specific implementation of an SDK
+header. List the exact header in `headers` and add the library as a dependency
+of the product that uses it. The SDK supplies defaults for other headers.
+For example, the browser Playground provides its own output stream. Selecting
+a different C++ compiler with `cxx` alone leaves the SDK defaults in place.
+
 ## Script execution
 
 Use `carven build --release` to select a Release build. With

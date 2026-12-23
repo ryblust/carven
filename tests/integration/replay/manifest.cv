@@ -1,0 +1,68 @@
+import .work using { binary, prefix, run, workspace }
+import std::fs using { join, read_text, resolve, status, write_text }
+import std::json using JSONValue;
+import std::utf using starts_with;
+
+private const network = r"""
+    import std::net using { NetConnectionView, NetError, read }
+    private async fn copy(source: NetConnectionView) throw NetError { await read(source, 10)?; }
+    private fn main() {}
+    """;
+
+private const paths = r"""
+    import std::fs using join;
+    fn main() { println(join("a", "b")); }
+    """;
+
+// Only inspect the published consumer interface. An unrelated build.cv must not run.
+private fn translate(project: str, sdk: str, provider: str) -> String {
+    run(project, binary(sdk, "bin/carven"), ["compile", "-o", "generated files", "main.cv"])?;
+    let output = join(project, "generated files");
+    let data = JSONValue::parse(read_text(join(output, "manifest.json"))?)?;
+    var sources: Vector<String> = [];
+    var external: Vector<String> = [];
+    for item in data.elements_at("native_sources")? {
+        let path = item.as_str()?;
+        assert(resolve(path)? == path && status(path)? == .File, path);
+        assert(!sources.contains(path), f"duplicate native unit {path}");
+        sources.push(path);
+        if !starts_with(path, f"{output}/") => external.push(path);
+    }
+    assert(
+        external.length() == 1
+        && external[0] == join(sdk, f"crafts/carven/std/{provider}/native.cpp")
+    );
+    let libraries = data.elements_at("system_libraries")?;
+    if provider == "net" {
+        assert(sources.length() == 3);
+        assert(sources.contains(join(output, "modules/main.cpp")));
+        assert(sources.contains(join(output, "carven/program-entry.cpp")));
+        assert(libraries.length() == 1 && libraries[0].members()?.length() == 2);
+        assert(libraries[0].get_str("platform")? == "windows");
+        let names = libraries[0].elements_at("libraries")?;
+        assert(names.length() == 1 && names[0].as_str()? == "ws2_32");
+    } else {
+        assert(libraries.is_empty());
+    }
+    return data.get("native_sources")?.to_json()?;
+}
+
+let sdk = prefix()?;
+let directory = workspace("manifest")?;
+let project = directory.path();
+let entry = join(project, "main.cv");
+let manifest = join(project, "generated files/manifest.json");
+write_text(join(project, "build.cv"), "invalid project declaration!\n")?;
+write_text(entry, network)?;
+let first = translate(project, sdk, "net")?;
+assert(translate(project, sdk, "net")? == first);
+var stale = JSONValue::parse(read_text(manifest)?)?;
+stale.set("native_sources", JSONValue::array())?;
+write_text(manifest, stale.to_json()?)?;
+assert(translate(project, sdk, "net")? == first);
+write_text(entry, paths)?;
+translate(project, sdk, "fs")?;
+write_text(entry, network)?;
+assert(translate(project, sdk, "net")? == first);
+directory.close()?;
+println("Manifest selection, platform requirements, reuse, repair and rollback passed.");

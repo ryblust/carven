@@ -257,6 +257,7 @@ struct Launch {
     char** argv;
     char** envp;
     int channel;
+    int diagnostics;
     std::string directory;
     std::string output;
     std::string error;
@@ -319,6 +320,9 @@ auto execute_child(
             || ::dup2(request.channel, STDOUT_FILENO) < 0) {
             return errno;
         }
+    }
+    if (request.diagnostics >= 0 && ::dup2(request.diagnostics, STDERR_FILENO) < 0) {
+        return errno;
     }
     if (!request.output.empty()) {
         if (const auto code = redirect_file(request.output.c_str(), STDOUT_FILENO)) {
@@ -434,6 +438,9 @@ auto launch_child(const Launch& request, pid_t& child) noexcept -> int {
             code = ::posix_spawn_file_actions_adddup2(&actions, request.channel, STDOUT_FILENO);
         }
     }
+    if (code == 0 && request.diagnostics >= 0) {
+        code = ::posix_spawn_file_actions_adddup2(&actions, request.diagnostics, STDERR_FILENO);
+    }
     constexpr auto flags = O_WRONLY | O_CREAT | O_TRUNC;
     if (code == 0 && !request.output.empty()) {
         code = ::posix_spawn_file_actions_addopen(
@@ -509,7 +516,8 @@ auto spawn_impl(
     bool inherited,
     std::string_view output = {},
     std::string_view error = {},
-    std::span<std::string> variables = {}
+    std::span<std::string> variables = {},
+    State* diagnostics = nullptr
 ) noexcept -> Spawned {
     if (program.empty()
         || program.find('\0') != std::string_view::npos
@@ -613,9 +621,21 @@ auto spawn_impl(
             return {.process = {}, .code = static_cast<std::int32_t>(GetLastError())};
         }
     }
-    auto child_error = error.empty() ? inherited_handle(STD_ERROR_HANDLE)
-        : error == output            ? duplicate_handle(child_output.get())
-                                     : output_file(error);
+    auto child_error = OwnedHandle();
+    if (diagnostics) {
+        HANDLE writer;
+        if (!CreatePipe(&diagnostics->output, &writer, nullptr, 0)) {
+            return {.process = {}, .code = static_cast<std::int32_t>(GetLastError())};
+        }
+        child_error.reset(writer);
+        if (!SetHandleInformation(writer, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+            return {.process = {}, .code = static_cast<std::int32_t>(GetLastError())};
+        }
+    } else {
+        child_error = error.empty() ? inherited_handle(STD_ERROR_HANDLE)
+            : error == output       ? duplicate_handle(child_output.get())
+                                    : output_file(error);
+    }
     if (!child_error) {
         return {.process = {}, .code = static_cast<std::int32_t>(GetLastError())};
     }
@@ -706,17 +726,32 @@ auto spawn_impl(
 
     int sockets[2] = {-1, -1};
     auto child = pid_t(-1);
+    int errors[2] = {-1, -1};
     auto code = inherited ? 0 : open_channel(sockets);
+    if (!code && diagnostics) {
+        code = open_channel(errors);
+        diagnostics->socket = errors[0];
+        if (!code) {
+            const auto flags = ::fcntl(errors[0], F_GETFL);
+            if (flags < 0 || ::fcntl(errors[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+                code = errno;
+            }
+        }
+    }
     if (code == 0) {
         const auto request = Launch {
             .argv = argv.data(),
             .envp = envp,
             .channel = sockets[1],
+            .diagnostics = errors[1],
             .directory = std::string(directory),
             .output = std::string(output),
             .error = std::string(error),
         };
         code = launch_child(request, child);
+    }
+    if (errors[1] >= 0) {
+        ::close(errors[1]);
     }
     if (sockets[1] >= 0) {
         ::close(sockets[1]);
@@ -758,12 +793,26 @@ auto spawn(
     return {child.code, {std::move(child.process), {}}};
 }
 
-auto spawn_inherited(
+// The second handle owns just the stderr reader. Both streams use the same
+// asynchronous read operation, with independent pending reads and cancellation.
+auto spawn_captured(
     std::string_view program,
     runtime::Slice<runtime::String> arguments,
-    std::string_view output
+    std::string_view directory
+) noexcept -> CaptureResult {
+    auto stream = std::make_shared<State>();
+    auto child = spawn_impl(program, arguments, directory, false, {}, {}, {}, stream.get());
+    return {child.code, {std::move(child.process), {Handle {std::move(stream)}, {}}}};
+}
+
+auto spawn_redirected(
+    std::string_view program,
+    runtime::Slice<runtime::String> arguments,
+    std::string_view directory,
+    std::string_view output,
+    std::string_view error
 ) noexcept -> SpawnResult {
-    auto child = spawn_impl(program, arguments, {}, true, output);
+    auto child = spawn_impl(program, arguments, directory, true, output, error);
     return {child.code, {std::move(child.process), {}}};
 }
 

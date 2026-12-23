@@ -119,7 +119,7 @@ private fn verify_bootstrap(
 ) throw FileError + ProcessFailure + VerificationError {
     let project = join(work, "bootstrap");
     let workspace = join(project, "build/bootstrap/workspace");
-    for path in ["src/replaced", "tools/setup", "tests", "benchmarks/build", "crafts"] {
+    for path in ["src/replaced", "tools", "tests", "benchmarks/build", "crafts"] {
         create_directories(join(project, path))?;
     }
     command(
@@ -128,11 +128,8 @@ private fn verify_bootstrap(
         work,
         join(work, "bootstrap-sdk.log")
     )?;
-    copy_file_if_different(join(root, "bootstrap.cv"), join(project, "bootstrap.cv"))?;
-    for module in ["windows", "xclang"] {
-        let file = f"tools/setup/{module}.cv";
-        copy_file_if_different(join(root, file), join(project, file))?;
-    }
+    let bootstrap = "scripts/toolchain/bootstrap.cv";
+    copy_project(join(root, "scripts/toolchain"), join(project, "scripts/toolchain"))?;
     copy_file_if_different(
         join(root, "tests/fixtures/toolchain/build.cv"),
         join(project, "build.cv")
@@ -153,7 +150,7 @@ private fn verify_bootstrap(
     write_text(join(project, "src/replaced/child.cv"), "// old directory\n")?;
     write_text(join(project, "src/expanded"), "old file")?;
 
-    let arguments: Vector<String> = ["interpret", "bootstrap.cv"];
+    let arguments: Vector<String> = ["interpret", bootstrap];
     command(compiler, arguments, project, join(work, "bootstrap-first.log"))?;
     require_result(
         read_text(join(workspace, "build/release/producer"))? == seed
@@ -175,7 +172,7 @@ private fn verify_bootstrap(
     let source_stamp = signature(copy)?;
     let stage1_stamp = signature(stage1)?;
     let staged_stamp = signature(staged)?;
-    command(compiler, ["run", "bootstrap.cv"], project, join(work, "bootstrap-again.log"))?;
+    command(compiler, ["run", bootstrap], project, join(work, "bootstrap-again.log"))?;
     require_result(
         signature(copy)? == source_stamp
         && signature(stage1)? == stage1_stamp
@@ -261,6 +258,10 @@ private fn verify_bundle(
     work: str,
     label: str
 ) throw FileError + ProcessFailure + VerificationError {
+    require_result(
+        read_text(join(root, "LICENSE"))? == read_text(join(prefix, "LICENSE"))?,
+        f"{label} license differs from the repository license"
+    )?;
     for name in programs {
         command(
             "/usr/bin/cmp",
@@ -712,7 +713,7 @@ private fn main() throw FileError + ProcessFailure + VerificationError {
     let linux = operating_system() == .Linux;
     require_result(linux || operating_system() == .MacOS, "expected a macOS or Linux host")?;
     let root = resolve(".")?;
-    let installer = join(root, "install.cv");
+    let installer = join(root, "scripts/toolchain/install.cv");
     let sample = join(root, "benchmarks/compiler/fixtures/small");
     require_result(status(installer)? == .File, "run from the repository root")?;
     require_result(

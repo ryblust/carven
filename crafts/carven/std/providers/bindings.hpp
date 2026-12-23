@@ -46,6 +46,10 @@ constexpr auto visit_bindings(
     }
     CARVEN_STANDARD_OPERATION(fs::open, true);
     CARVEN_STANDARD_OPERATION(fs::lock_file, true);
+    CARVEN_STANDARD_OPERATION(fs::temporary, true);
+    CARVEN_STANDARD_OPERATION(fs::temporary_path, false);
+    CARVEN_STANDARD_OPERATION(fs::cleanup, true);
+    CARVEN_STANDARD_OPERATION(fs::keep, true);
     CARVEN_QUERY_OPERATION(fs::read, true);
     CARVEN_QUERY_OPERATION(fs::size, true);
     CARVEN_QUERY_OPERATION(fs::close, true);
@@ -95,7 +99,8 @@ constexpr auto visit_bindings(
     CARVEN_STANDARD_OPERATION(io::write_output, true);
 
     CARVEN_STANDARD_OPERATION(process::spawn, true);
-    CARVEN_STANDARD_OPERATION(process::spawn_inherited, true);
+    CARVEN_STANDARD_OPERATION(process::spawn_redirected, true);
+    CARVEN_STANDARD_OPERATION(process::spawn_captured, true);
     CARVEN_STANDARD_OPERATION(process::parallelism, true);
     CARVEN_STANDARD_OPERATION(process::environment, true);
     CARVEN_STANDARD_OPERATION(process::environment_set, true);
@@ -147,6 +152,7 @@ constexpr auto visit_bindings(
     CARVEN_STANDARD_CONVERSION(channel::Result);
     CARVEN_STANDARD_CONVERSION(fs::Reader);
     if (!query) {
+        CARVEN_STANDARD_CONVERSION(fs::Temporary);
         CARVEN_STANDARD_CONVERSION(process::Handle);
         CARVEN_STANDARD_CONVERSION(process::Group);
     }

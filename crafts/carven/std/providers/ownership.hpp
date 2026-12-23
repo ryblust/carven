@@ -211,6 +211,7 @@ struct Payload<runtime::Vector<T>> final {
         static auto clone(const Type&) noexcept -> std::size_t { return 0; }                       \
     }
 CARVEN_SCALAR_PAYLOAD(fs::Reader);
+CARVEN_SCALAR_PAYLOAD(fs::Temporary);
 CARVEN_SCALAR_PAYLOAD(fs::OpenResult);
 CARVEN_SCALAR_PAYLOAD(process::RunResult);
 // Process handles and groups retain OS state. Copy shares that state, as Reader
@@ -275,6 +276,7 @@ struct FreshResult {
 #define CARVEN_FRESH_RESULT(Operation)                                                             \
     template<>                                                                                     \
     struct OperationWork<Operation> final : FreshResult {}
+CARVEN_FRESH_RESULT(&fs::temporary_path);
 CARVEN_FRESH_RESULT(&fs::read);
 CARVEN_FRESH_RESULT(&fs::canonical);
 CARVEN_FRESH_RESULT(&fs::resolve);

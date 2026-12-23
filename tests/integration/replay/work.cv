@@ -1,0 +1,92 @@
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directory_new,
+    entries,
+    filename,
+    join,
+    link_status,
+    read_text,
+    TemporaryDirectory
+}
+import std::process using { ProcessError, environment, find_executable, operating_system, run_with }
+import std::utf using { contains, split_once, trim_ascii, EmptySeparator }
+
+fn workspace(label: str) -> TemporaryDirectory throw FileError {
+    let directory = TemporaryDirectory::create()?;
+    println(label, directory.path());
+    return directory;
+}
+
+private fn copy(source: str, target: str) throw FileError {
+    assert(create_directory_new(target)?);
+    for entry in entries(source)? {
+        let name = filename(entry);
+        if ["bin", "build", ".xmake"].contains(name) => continue;
+        let dest = join(target, name);
+        if link_status(entry)? == .Directory {
+            copy(entry, dest)?;
+        } else {
+            copy_file_if_different(entry, dest)?;
+        }
+    }
+}
+
+fn fixture(root: str, name: str) -> String throw FileError {
+    let project = join(root, "client project");
+    copy(join("tests/integration", name), project)?;
+    return project;
+}
+
+fn binary(root: str, name: str) -> String =>
+    if operating_system() == .Windows { join(root, f"{name}.exe") } else { join(root, name) };
+
+// A replacement must exercise exactly the requested edit, even after a fixture changes.
+fn changed(text: str, before: str, after: str) -> String {
+    let part = try {
+        split_once(text, before)?
+    } catch {
+        EmptySeparator(_) => assert(false, "empty edit pattern"),
+    };
+    assert(part.found && !contains(part.after, before), f"expected one occurrence of '{before}'");
+    return f"{part.before}{after}{part.after}";
+}
+
+fn command(
+    root: str,
+    program: str,
+    args: [String],
+    rejection: str
+) -> String throw ProcessError + FileError {
+    let log = join(root, "command.log");
+    let code = run_with(
+        find_executable(program)?,
+        args,
+        {
+            directory: root,
+            stdout: log,
+            stderr: log
+        }
+    )?;
+    let output = read_text(log)?;
+    if rejection.is_empty() {
+        assert(code == 0, f"{program} exited with {code}\n{output}");
+    } else {
+        assert(
+            code != 0 && contains(output, rejection),
+            f"expected rejection '{rejection}'\n{output}"
+        );
+    }
+    return trim_ascii(output);
+}
+
+fn run(root: str, program: str, args: [String]) -> String throw ProcessError + FileError =>
+    command(root, program, args, "")?;
+
+// The Xmake rules consume the same prefix. The interpreter can belong to a different stage.
+fn prefix() -> String throw ProcessError + FileError {
+    let path = environment("CARVEN_PREFIX")?;
+    assert(!path.is_empty(), "set CARVEN_PREFIX to the installation under test");
+    return canonical(path)?;
+}

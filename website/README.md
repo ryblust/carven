@@ -4,15 +4,18 @@ This directory contains the bilingual website and the [Playground client](src/pl
 The [project documentation](../docs/README.md) supplies both languages.
 Edit Markdown under `docs/` and `docs/zh/`. The first heading supplies the title.
 The numbered links in the learning indexes determine lesson order.
+The Playground loads four runnable projects from [examples/](../examples/).
+Edit the programs there. If a project adds a source or input file, update
+the file list in [ContentRepository.ts](scripts/content/ContentRepository.ts).
 The build resolves repository links and generates one route per language.
 Mark a standalone example with a `carven run` fence to enable execution.
 
-Run `carven interpret reference.cv` in the repository root with the matching
+Run `carven interpret scripts/docs/reference.cv` in the repository root with the matching
 SDK to update the shared module pages and declaration index. Use
-`carven interpret reference.cv -- --check` to verify them. A reading build
+`carven interpret scripts/docs/reference.cv -- --check` to verify them. A reading build
 uses the checked-in files and needs no compiler.
 
-`reference.cv` uses the same standard library inventory as `carven doc`.
+`scripts/docs/reference.cv` uses the same standard library inventory as `carven doc`.
 Both languages use `docs/standard/api/symbols.json` for signatures, call
 forms, declaration notes and diagnostic codes. Edit the declaration or the
 compiler’s description, then regenerate the index. Keep tutorials and
@@ -44,7 +47,7 @@ To test a URL prefix, set the same `BASE_PATH` for the build, link check and pre
 
 Use the [browser build instructions](wasm/README.md)
 to set up WASI SDK 34. From the repository root, run
-`build/release/bin/carven interpret website.cv`. The script prepares
+`build/release/bin/carven interpret scripts/docs/website.cv`. The script prepares
 `public/playground-assets/` for this checkout. Keep the generated files out
 of Git.
 
@@ -58,15 +61,22 @@ SHA-256 of the concatenated lowercase SHA-256 hex digests of the WASM and
 Craft files, in that order. It checks the reactor interface, size limits and
 source package format before replacing the preview.
 
+## Publish to GitHub Pages
+
+After CI passes on a push to `main`, run **Publish website** on that branch.
+It deploys the verified `website` artifact for the selected commit, including
+the Playground and both languages. CI builds the site under the repository
+path, such as `/carven/`. The reading build is for validation only.
+
 ## Generated files
 
-| Location                                    | Produced by             | Purpose                                                                  |
-| ------------------------------------------- | ----------------------- | ------------------------------------------------------------------------ |
-| `docs/standard/api/` at the repository root | `reference.cv`          | Shared API pages and symbol index, tracked for GitHub and reading builds |
-| `src/generated/`                            | Effect content pipeline | Page content, route definitions, navigation and search data              |
-| `src/routeTree.gen.ts`                      | TanStack Router         | Route types and page imports                                             |
-| `public/playground-assets/`                 | `website.cv`            | Browser compiler, Craft sources and notices                              |
-| `dist/client/`                              | Vite and TanStack Start | Static site to serve                                                     |
+| Location                                    | Produced by                 | Purpose                                                                  |
+| ------------------------------------------- | --------------------------- | ------------------------------------------------------------------------ |
+| `docs/standard/api/` at the repository root | `scripts/docs/reference.cv` | Shared API pages and symbol index, tracked for GitHub and reading builds |
+| `src/generated/`                            | Effect content pipeline     | Page content, route definitions, navigation and search data              |
+| `src/routeTree.gen.ts`                      | TanStack Router             | Route types and page imports                                             |
+| `public/playground-assets/`                 | `scripts/docs/website.cv`   | Browser compiler, Craft sources and notices                              |
+| `dist/client/`                              | Vite and TanStack Start     | Static site to serve                                                     |
 
 A reading build and a full build share the output directory. Run the full
 build last to preview executable examples. Edit Markdown under the root

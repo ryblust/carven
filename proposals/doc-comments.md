@@ -5,7 +5,7 @@
 ## Summary
 
 Hover and `carven doc` can show adjacent line comments. The public declaration
-inventory used by `reference.cv` supplies signatures and source locations.
+inventory used by `scripts/docs/reference.cv` supplies signatures and source locations.
 Decide how a reference generator should obtain the same explanation, including
 when it runs without access to the original source files.
 

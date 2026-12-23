@@ -60,6 +60,8 @@ carven test demo
 - 在 `profiles.debug` 和 `profiles.release` 中设置不同配置的选项。工程默认采用 Debug。通用设置放在 `options.settings` 中，头文件目录、库、宏和额外编译输入放在 `options.native` 中。`cxx` 留空时选择配套的 xclang，填写驱动路径可选用自备工具链。
 - 内联测试适合验证局部行为，可以访问同一模块内的私有声明。用独立的调用程序验证公开接口。具名测试目标可以向测试驱动传递参数和已构建的产品路径。用 `carven test -g NAME` 选择测试组。
 
+如果某个平台需要自行实现 SDK 头文件中的接口，在 `SourceLibrary` 的 `headers` 里列出对应的头文件，再让使用它的产品依赖这个库。其他头文件仍使用 SDK 的默认实现。例如，浏览器 Playground 提供自己的输出流。单独设置 `cxx` 只会更换 C++ 编译器，默认实现保持不变。
+
 ## 脚本执行
 
 要按 Release 配置构建，使用 `carven build --release`。如果执行 `carven interpret build.cv -- build --release`，`--` 后面的内容是[脚本参数](../language/entry-testing.md)。只有脚本主动读取这些参数并据此调整计划，构建配置才会改变。
