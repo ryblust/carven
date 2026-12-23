@@ -1,4 +1,21 @@
-import std::build using { BuildTarget, BuildProfiles, TestTarget, project, source_files }
+import std::build using {
+    BuildOptions,
+    BuildTarget,
+    BuildProfiles,
+    TestTarget,
+    project,
+    source_files
+}
+import std::process using operating_system;
+
+// The interpreter walks nested expressions on the native stack.
+private const interpreter_options = BuildOptions {
+    native: {
+        link_flags: if operating_system() == .Windows { ["-Wl,--stack,33554432"] } else { [] },
+        ...
+    },
+    ...
+};
 
 private const distribution_profiles = BuildProfiles {
     release: [.LTO(.Thin), .PCH(true), .WarningsAsErrors(true)],
@@ -7,6 +24,7 @@ private const distribution_profiles = BuildProfiles {
 
 private const compiler = BuildTarget {
     name: "carven",
+    options: interpreter_options,
     groups: ["compiler", "distribution"],
     sources: [
         "src/evaluation/native/execution.cpp",
@@ -41,6 +59,7 @@ private const language_server = BuildTarget {
 
 private const analyzer = BuildTarget {
     name: "carven-analyzer",
+    options: interpreter_options,
     groups: ["editor", "distribution"],
     sources: ["src/evaluation/native/execution.cpp", "tools/analyzer/main.cv"],
     profiles: distribution_profiles,
@@ -74,6 +93,7 @@ private const hosting = BuildTarget {
 
 private const compiler_checks = TestTarget {
     name: "compiler-checks",
+    options: interpreter_options,
     groups: ["compiler"],
     sources: source_files({
         files: ["src/evaluation/native/execution.cpp"],
