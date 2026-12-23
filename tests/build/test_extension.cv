@@ -229,17 +229,26 @@ private fn verify_production_effect(
         consumer,
         r"""
         import .owner using number;
-        test "uses the ordinary implementation" { check(number() == 42); }
+        test "uses the imported number" { check(number() == 42); }
         """
     )?;
     write_text(
         join(work, "build.cv"),
         r"""
         import std::build using project;
+        import std::process using image_identity;
+
+        // Without an image identity the import owns the implementation.
+        // Linking the archive as well would give the same source two owners.
         project({
             targets: [
                 { name: "ordinary", kind: .StaticLibrary, sources: ["owner.cv"], ... },
-                { name: "consumer", sources: ["consumer.cv"], dependencies: ["ordinary"], ... }
+                {
+                    name: "consumer",
+                    sources: ["consumer.cv"],
+                    dependencies: if image_identity().is_empty() { [] } else { ["ordinary"] },
+                    ...
+                }
             ],
             ...
         })?;

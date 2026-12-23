@@ -36,6 +36,7 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <fstream>
+#include <sys/stat.h>
 #endif
 #endif
 
@@ -245,6 +246,26 @@ auto image_identity() noexcept -> runtime::String {
         cursor += command.cmdsize;
         remaining -= command.cmdsize;
     }
+#elif defined(__linux__)
+    // Follow the running image, even if another build replaces its pathname.
+    // Use the same file identity and timestamps as the native file provider.
+    struct stat image {};
+    if (::stat("/proc/self/exe", &image) != 0 || !S_ISREG(image.st_mode) || image.st_ino == 0) {
+        return {};
+    }
+    auto identity = std::string("linux");
+    const auto append = [&identity](auto value) noexcept {
+        identity.push_back(':');
+        identity.append(std::to_string(value));
+    };
+    append(image.st_dev);
+    append(image.st_ino);
+    append(image.st_size);
+    append(image.st_mtim.tv_sec);
+    append(image.st_mtim.tv_nsec);
+    append(image.st_ctim.tv_sec);
+    append(image.st_ctim.tv_nsec);
+    return runtime::String::from_utf8(std::move(identity));
 #endif
     return {};
 }
