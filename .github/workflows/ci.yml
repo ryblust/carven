@@ -102,9 +102,9 @@ jobs:
       - name: Bootstrap a clean checkout using only the relocated SDK
         run: |
           sdk="$PWD/build/tests/toolchain/relocated toolchain"
-          mkdir "$RUNNER_TEMP/rebuild"
-          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/rebuild"
-          cd "$RUNNER_TEMP/rebuild"
+          rebuild=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$rebuild"
+          cd "$rebuild"
           "$sdk/bin/carven" interpret bootstrap.cv
       - uses: xmake-io/github-action-setup-xmake@v1
         if: runner.os == 'macOS'
