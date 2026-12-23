@@ -24,15 +24,12 @@ jobs:
         name: Resolve the stage 0 compiler and xclang once for all hosts
         env:
           GH_TOKEN: ${{ github.token }}
-          SEED: ${{ vars.CARVEN_SEED_URL }}
         run: |
           metadata='{tag_name,assets:[.assets[] | select(.name | endswith(".tar.gz") or endswith(".tar.xz")) | {name,digest,browser_download_url}]}'
           xclang=$(gh api repos/clice-io/xclang/releases/latest --jq "$metadata")
           echo "xclang=$xclang" >> "$GITHUB_OUTPUT"
-          if [[ -z "$SEED" ]]; then
-            carven=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq "$metadata")
-            echo "carven=$carven" >> "$GITHUB_OUTPUT"
-          fi
+          carven=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq "$metadata")
+          echo "carven=$carven" >> "$GITHUB_OUTPUT"
 
   native:
     needs: releases
@@ -59,18 +56,42 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - name: Prepare the released compiler or the initial C++ seed
+      - name: Install the released toolchain
         env:
-          XCLANG_RELEASE: ${{ needs.releases.outputs.xclang }}
           CARVEN_RELEASE: ${{ needs.releases.outputs.carven }}
-          CARVEN_SEED_URL: ${{ vars.CARVEN_SEED_URL }}
-          CARVEN_SEED_SHA256: ${{ vars.CARVEN_SEED_SHA256 }}
-        run: python .github/stage0.py "${{ matrix.host }}" "${{ matrix.target }}"
+          XCLANG_RELEASE: ${{ needs.releases.outputs.xclang }}
+          TARGET: ${{ matrix.target }}
+          HOST: ${{ matrix.host }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive="carven-$TARGET.tar.gz"
+          asset=$(jq -bec --arg name "$archive" '.assets[] | select(.name == $name)' <<< "$CARVEN_RELEASE")
+          curl --fail --location --retry 3 -o "$archive" "$(jq -ber .browser_download_url <<< "$asset")"
+          digest=$(jq -ber .digest <<< "$asset")
+          if [[ $RUNNER_OS == macOS ]]; then
+            echo "${digest#sha256:}  $archive" | shasum -a 256 -c -
+          else
+            echo "${digest#sha256:}  $archive" | sha256sum -c -
+          fi
+          mkdir stage0
+          tar -xzf "$archive" -C stage0
+          stage0/bin/carven --version
+
+          version=$(jq -ber .tag_name <<< "$XCLANG_RELEASE")
+          name="xclang-$version-$HOST.tar.xz"
+          asset=$(jq -bec --arg name "$name" '.assets[] | select(.name == $name)' <<< "$XCLANG_RELEASE")
+          digest=$(jq -ber .digest <<< "$asset")
+          echo "CARVEN_XCLANG_SHA256=${digest#sha256:}" >> "$GITHUB_ENV"
+          if ! grep -Fxq "${digest#sha256:}" stage0/.carven-xclang; then
+            curl --fail --location --retry 3 -o xclang.tar.xz "$(jq -ber .browser_download_url <<< "$asset")"
+          fi
       - name: Bootstrap the checkout
-        run: '"$RUNNER_TEMP/stage0/bin/carven" interpret scripts/toolchain/bootstrap.cv -- --xclang-archive "$RUNNER_TEMP/xclang.tar.xz"'
+        run: |
+          args=()
+          if [[ -f "$RUNNER_TEMP/xclang.tar.xz" ]]; then
+            args=(-- --xclang-archive "$RUNNER_TEMP/xclang.tar.xz")
+          fi
+          "$RUNNER_TEMP/stage0/bin/carven" interpret scripts/toolchain/bootstrap.cv "${args[@]}"
       - name: Check the generated reference
         run: build/release/bin/carven interpret scripts/docs/reference.cv -- --check
       - name: Run the complete POSIX driver, including archive and relocation
@@ -130,19 +151,19 @@ jobs:
           path: build/carven-seed.tar.gz*
           if-no-files-found: error
       - uses: actions/setup-node@v7
-        if: runner.os == 'macOS'
+        if: runner.os == 'Linux'
         with:
           node-version: '26.15.1'
       - uses: pnpm/action-setup@v6
-        if: runner.os == 'macOS'
+        if: runner.os == 'Linux'
         with:
           package_json_file: website/package.json
       - uses: bytecodealliance/setup-wasi-sdk-action@v1
-        if: runner.os == 'macOS'
+        if: runner.os == 'Linux'
         with:
           version: '34'
       - name: Build and test the browser compiler
-        if: runner.os == 'macOS'
+        if: runner.os == 'Linux'
         env:
           BASE_PATH: /${{ github.event.repository.name }}/
           SITE_URL: https://${{ github.repository_owner }}.github.io
@@ -152,12 +173,6 @@ jobs:
           pnpm --dir website build
           pnpm --dir website check:links
           pnpm --dir website test
-      - uses: actions/upload-artifact@v7
-        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          name: website
-          path: website/dist/client/
-          if-no-files-found: error
       - name: Name the verified distribution for its host
         run: |
           cd build/tests/toolchain

@@ -62,18 +62,18 @@ xclang once for all hosts and verifies each package against its release
 digest. To reproduce that build with a different xclang than the checkout
 specifies, set `CARVEN_XCLANG_SHA256` to the verified digest for your host.
 
-For the first release, set the repository variables `CARVEN_SEED_URL`
-and `CARVEN_SEED_SHA256` to the HTTPS address and digest of the source
-archive below. This selects the C++ route explicitly. Clear both variables
-once a compatible toolchain is published. A missing or invalid release
-package stops the build.
+CI reuses the bundled xclang when its digest matches the selected release.
+Otherwise the bootstrap script verifies and stages the selected xclang
+archive. A missing or invalid toolchain package stops the build.
+Use the C++ seed below to start on a host without a compatible compiler.
 
 Run [Distribution](../../.github/workflows/distribution.yml) on the exact
 commit that passed CI. It collects the artifacts. Unpack the result and
 verify the toolchains and source seed against their checksums. Upload the
 archives, checksum files and VS Code extension as individual GitHub Release
 assets. Preserve the filenames so CI can find each platform package. After
-switching to the release, rerun the bootstrap on all three hosts.
+publishing, run [Publish website](../../.github/workflows/pages.yml) on
+`main` and check the next bootstrap on all three hosts.
 
 ## Start from C++ sources
 

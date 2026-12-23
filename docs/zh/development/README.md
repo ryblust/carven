@@ -39,9 +39,9 @@ build/release/bin/carven interpret scripts/toolchain/install.cv -- "$HOME/tools/
 
 [CI](../../../.github/workflows/ci.yml) 下载各平台最新正式版的 Carven 工具链，用其中的编译器执行与本地相同的 `scripts/toolchain/bootstrap.cv`。每次 CI 只选一次 xclang 的最新稳定版，再按平台校验下载包。如果本地源码记录的 xclang 版本不同，复现 CI 构建时将 `CARVEN_XCLANG_SHA256` 设为已核实的对应平台归档摘要。
 
-首次发布时，将下文源码包的 HTTPS 地址和 SHA-256 摘要分别填入仓库变量 `CARVEN_SEED_URL` 和 `CARVEN_SEED_SHA256`，让 CI 从 C++ 源码启动。发布可用的工具链后清除这两个变量。日常构建中，发行包缺失或校验失败会直接报错。
+如果工具链随附的 xclang 与 CI 选定版本的摘要一致，直接复用。否则，自举脚本会验证并安装选定的 xclang。发行包缺失或校验失败会中止构建。在没有兼容编译器的平台上，可以从下文的 C++ 源码包开始自举。
 
-发布时，在通过 CI 的同一提交上运行 [Distribution](../../../.github/workflows/distribution.yml)。它只收集构建产物。解压后核对各平台的工具链、源码包及对应的校验文件，再将这些文件和 VS Code 扩展分别上传到 GitHub Release。保留原文件名，下一次 CI 会按名称查找平台包。切换到发行版后，重新运行三个平台的自举，确认都能从发行包启动。
+发布时，在通过 CI 的同一提交上运行 [Distribution](../../../.github/workflows/distribution.yml)。它只收集构建产物。解压后核对各平台的工具链、源码包及对应的校验文件，再将这些文件和 VS Code 扩展分别上传到 GitHub Release。保留原文件名，下一次 CI 会按名称查找平台包。发布后，在 `main` 上运行 [Publish website](../../../.github/workflows/pages.yml)，并确认三个平台的下一轮自举都能从发行包启动。
 
 ## 从 C++ 源码开始
 

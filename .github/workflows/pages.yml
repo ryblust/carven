@@ -4,41 +4,71 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: read
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: github-pages
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    steps:
+      - name: Install the latest published toolchain
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=carven-linux-x86_64-gnu.tar.gz
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
+          tag=$(jq -er .tag_name release.json)
+          asset=$(jq -ec --arg name "$archive" '.assets[] | select(.name == $name)' release.json)
+          curl --fail --location --retry 3 -o "$archive" "$(jq -er .browser_download_url <<< "$asset")"
+          digest=$(jq -er .digest <<< "$asset")
+          echo "${digest#sha256:}  $archive" | sha256sum -c -
+          mkdir sdk
+          tar -xzf "$archive" -C sdk
+          sdk/bin/carven --version
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.15.1'
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: website/package.json
+      - uses: bytecodealliance/setup-wasi-sdk-action@v1
+        with:
+          version: '34'
+      - name: Build and test the published release
+        env:
+          BASE_PATH: /${{ github.event.repository.name }}/
+          SITE_URL: https://${{ github.repository_owner }}.github.io
+        run: |
+          pnpm --dir website install --frozen-lockfile
+          "$RUNNER_TEMP/sdk/bin/carven" interpret scripts/docs/reference.cv -- --check
+          "$RUNNER_TEMP/sdk/bin/carven" interpret scripts/docs/website.cv
+          pnpm --dir website build
+          pnpm --dir website check:links
+          pnpm --dir website test
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: website/dist/client
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Download the verified website for this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          run_id=$(gh run list --workflow ci.yml --event push --branch main \
-            --commit "$GITHUB_SHA" --status success --limit 1 \
-            --json databaseId --jq '.[0].databaseId // empty')
-          if [ -z "$run_id" ]; then
-            echo "::error::Wait for a successful main push CI run for $GITHUB_SHA."
-            exit 1
-          fi
-          gh run download "$run_id" --name website --dir site
-          test -s site/index.html
-          test -s site/zh/index.html
-          test -s site/playground-assets/carven.wasm
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: site
       - id: deployment
         uses: actions/deploy-pages@v5

@@ -63,10 +63,11 @@ source package format before replacing the preview.
 
 ## Publish to GitHub Pages
 
-After CI passes on a push to `main`, run **Publish website** on that branch.
-It deploys the verified `website` artifact for the selected commit, including
-the Playground and both languages. CI builds the site under the repository
-path, such as `/carven/`. The reading build is for validation only.
+Run **Publish website** on `main` after publishing a GitHub Release.
+The workflow checks out the latest stable tag and verifies the matching
+Linux toolchain against its release digest. It builds the Playground and
+both languages under the repository path, runs the link checks and tests,
+then deploys `dist/client` to Pages. The reading build is for validation only.
 
 ## Generated files
 
