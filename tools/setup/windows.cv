@@ -42,7 +42,27 @@ const fn remove_tree(root: str) throw FileError {
 
 // Use one process per manifest. Read UTF-8 file names literally and
 // emit a deterministic, BOM-free checksum file even on PowerShell 5.
-private const hash_script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); foreach ($p in [IO.File]::ReadAllLines((Join-Path $PWD.Path '.carven-hash-inputs'))) { $h=Get-FileHash -LiteralPath $p -Algorithm SHA256; if ($h.Hash.Length -ne 64) { exit 1 }; [Console]::Write($h.Hash.ToLowerInvariant()+'  '+$p+[char]10) }";
+// Use the framework directly. A parent shell can set a module search path
+// that does not contain Windows PowerShell's Get-FileHash command.
+private const hash_script = r"""
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $root = $PWD.Path
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($p in [IO.File]::ReadAllLines([IO.Path]::Combine($root, '.carven-hash-inputs'))) {
+            $file = [IO.File]::OpenRead([IO.Path]::Combine($root, $p))
+            try {
+                $hash = [BitConverter]::ToString($sha.ComputeHash($file)).Replace('-', '').ToLowerInvariant()
+                [Console]::Write($hash + '  ' + $p + [char]10)
+            } finally {
+                $file.Dispose()
+            }
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    """;
 
 const fn hashes(
     paths: [String],
